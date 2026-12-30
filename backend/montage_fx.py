@@ -12,7 +12,9 @@ from typing import Any
 
 import numpy as np
 
+from . import jobproc
 from .config import CACHE_DIR
+from .music_engine import align_music, music_duration
 
 SFX_DIR = CACHE_DIR / "sfx"
 SFX_DIR.mkdir(parents=True, exist_ok=True)
@@ -105,6 +107,31 @@ def _probe_video_info(path: Path) -> tuple[float, int, int, bool]:
     except Exception:
         pass
     return dur, w, h, has_a
+
+
+def probe_fps(path: Path) -> float:
+    """Real frame rate of a video (60.0 if it cannot be read)."""
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe and path.is_file():
+        try:
+            r = subprocess.run(
+                [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=avg_frame_rate,r_frame_rate",
+                 "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+                capture_output=True, text=True, timeout=8,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            rates = []
+            for line in (r.stdout or "").split():  # r_frame_rate, then avg_frame_rate
+                num, _, den = line.partition("/")
+                if float(den or 1) > 0 and 1 <= float(num) / float(den or 1) <= 1000:
+                    rates.append(float(num) / float(den or 1))
+            if rates:
+                # A joined clip can average 59.92 although it is 60 FPS; a real VFR file differs much more
+                nominal, average = rates[0], rates[-1]
+                return round(nominal if abs(nominal - average) <= nominal * 0.01 else average, 3)
+        except Exception:
+            pass
+    return 60.0
 
 
 def build_kill_camera_fx_filter(
@@ -200,15 +227,27 @@ def assemble_montage_with_transitions(
     music_volume: float = 0.85,
     game_volume: float = 0.72,
     work_dir: Path | None = None,
+    output_fps: int | float | None = None,
+    music_analysis: dict[str, Any] | None = None,
+    seg_scores: list[float] | None = None,
+    job_id: str | None = None,
+    info: dict[str, Any] | None = None,
 ) -> Path:
     """Stitch rendered CS2 segments with REAL xfade whip/flash/zoom transitions,
     kill-synced punch-zoom/shake/flash/bloom, and sub-bass kill boom + whoosh SFX!
+
+    output_fps: frame rate of the joined video. None keeps the highest rate among the segments.
+    music_analysis: if given, the song is aligned to the first kill of the best-scored segment,
+    using the final timeline (after transition overlaps). `info` receives the values that were used.
     """
+    info = info if info is not None else {}
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         raise RuntimeError("FFmpeg bulunamadı.")
     if not seg_paths:
         raise RuntimeError("Birleştirilecek segment bulunamadı.")
+    fps = float(output_fps) if output_fps else max(probe_fps(p) for p in seg_paths)
+    info["output_fps"] = fps
 
     tmp_dir = work_dir or (CACHE_DIR / "montage_tmp")
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -238,8 +277,7 @@ def assemble_montage_with_transitions(
             if has_a:
                 cmd += ["-map", "0:a", "-c:a", "aac", "-b:a", "192k"]
             cmd += [*enc_args, str(fx_seg)]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
-                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            res = jobproc.run(job_id, cmd)
             if res.returncode == 0 and fx_seg.is_file():
                 fx_segs.append(fx_seg)
                 seg_infos.append(_probe_video_info(fx_seg))
@@ -251,6 +289,7 @@ def assemble_montage_with_transitions(
     joined_path = tmp_dir / "xfade_joined.mp4"
     transition_times: list[float] = []
     all_kill_times_global: list[float] = []
+    seg_starts: list[float] = [0.0]
 
     if len(fx_segs) == 1:
         shutil.copy2(fx_segs[0], joined_path)
@@ -265,7 +304,7 @@ def assemble_montage_with_transitions(
         # Ensure uniform fps/timebase before xfade
         fc_parts: list[str] = []
         for i in range(len(fx_segs)):
-            fc_parts.append(f"[{i}:v]settb=AVTB,fps=60,format=yuv420p[vs{i}]")
+            fc_parts.append(f"[{i}:v]fps={fps:g},settb=AVTB,format=yuv420p[vs{i}]")
             if seg_infos[i][3]:
                 fc_parts.append(f"[{i}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[as{i}]")
             else:
@@ -283,6 +322,7 @@ def assemble_montage_with_transitions(
             td = max(0.14, td)
             offset = max(0.05, cur_end - td)
             transition_times.append(offset)
+            seg_starts.append(offset)
 
             if transition_style == "auto" or not transition_style:
                 tname = TRANSITION_CYCLE[(i - 1) % len(TRANSITION_CYCLE)]
@@ -291,7 +331,7 @@ def assemble_montage_with_transitions(
 
             nxt_v = f"[vx{i}]"
             nxt_a = f"[ax{i}]"
-            fc_parts.append(f"{cur_v}[vs{i}]xfade=transition={tname}:duration={td:.2f}:offset={offset:.2f}{nxt_v}")
+            fc_parts.append(f"{cur_v}[vs{i}]xfade=transition={tname}:duration={td:.3f}:offset={offset:.3f}{nxt_v}")
             fc_parts.append(f"{cur_a}[as{i}]acrossfade=d={td:.2f}:c1=tri:c2=tri{nxt_a}")
 
             seg_kts = (kill_times_per_seg[i] if (kill_times_per_seg and i < len(kill_times_per_seg)) else [])
@@ -312,14 +352,37 @@ def assemble_montage_with_transitions(
             "-movflags", "+faststart",
             str(joined_path),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=420,
-                             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        res = jobproc.run(job_id, cmd)
         if res.returncode != 0:
             # Safe fallback to concat if xfade ever hits odd resolution mismatch
             concat_txt = tmp_dir / "fallback_concat.txt"
             concat_txt.write_text("\n".join(f"file '{p.resolve().as_posix()}'" for p in fx_segs), encoding="utf-8")
-            subprocess.run([ffmpeg_bin, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt), "-c", "copy", str(joined_path)],
-                           capture_output=True, check=True, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            jobproc.run(job_id, [ffmpeg_bin, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt), "-c", "copy", str(joined_path)], check=True)
+            # Plain cuts have no overlap, so later segments start later than planned.
+            info["transitions_failed"] = res.stderr[-300:]
+            planned = seg_starts
+            seg_starts = [sum(x[0] for x in seg_infos[:i]) for i in range(len(seg_infos))]
+            all_kill_times_global = [
+                round(kt + seg_starts[i] - planned[i], 2)
+                for i in range(len(seg_infos))
+                for kt in all_kill_times_global
+                if planned[i] <= kt < (planned[i + 1] if i + 1 < len(planned) else float("inf"))
+            ]
+            transition_times = seg_starts[1:]
+            total_dur = sum(x[0] for x in seg_infos)
+
+    # Line the music up with the first kill of the best clip, on the final timeline.
+    if music_analysis and music_path is not None and music_path.is_file():
+        scores = seg_scores if seg_scores and len(seg_scores) == len(seg_infos) else [0.0] * len(seg_infos)
+        best = max(range(len(seg_infos)), key=lambda i: (scores[i], -i))
+        best_kts = kill_times_per_seg[best] if (kill_times_per_seg and best < len(kill_times_per_seg)) else []
+        if best_kts:
+            target = seg_starts[best] + min(best_kts)
+        else:
+            target = min(5.0, max(1.0, total_dur * 0.35))
+        hit = align_music(music_analysis, target, total_dur, music_duration(music_path))
+        music_offset = hit["offset"]
+        info["alignment"] = {**hit, "best_segment": best + 1}
 
     # Step 3: Mix audio — real CS2 gunshots + optional user music + kill sub-boom & transition whoosh SFX!
     need_mix = (music_path is not None and music_path.is_file()) or (add_sfx and (all_kill_times_global or transition_times))
@@ -374,11 +437,11 @@ def assemble_montage_with_transitions(
         "-filter_complex", ";".join(fc_a),
         "-map", "0:v", "-map", "[a_final]",
         "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+        "-t", f"{total_dur:.3f}",
         "-movflags", "+faststart",
         str(out_path),
     ]
-    res = subprocess.run(mix_cmd, capture_output=True, text=True, timeout=180,
-                         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+    res = jobproc.run(job_id, mix_cmd)
     if res.returncode != 0:
         shutil.copy2(joined_path, out_path)
     return out_path

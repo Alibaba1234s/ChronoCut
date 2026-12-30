@@ -199,12 +199,14 @@ function initDialogs() {
           cs2_exe: $('#setCs2Exe').value.trim(),
           replays_dir: $('#setReplaysDir').value.trim(),
           hlae_exe: $('#setHlaeExe').value.trim(),
+          output_dir: $('#setOutputDir').value.trim(),
         }),
       });
       applyStatus(data);
       toast('Ayarlar kaydedildi.', 'ok');
       settingsDialog.close();
       loadDemos();
+      refreshJobs();
     } catch (e) { toast(e.message, 'err'); }
   });
   $('#btnClearCache').addEventListener('click', async () => {
@@ -241,6 +243,7 @@ function applyStatus(data) {
   $('#setCs2Exe').value = data.settings?.cs2_exe || '';
   $('#setReplaysDir').value = data.settings?.replays_dir || '';
   $('#setHlaeExe').value = data.settings?.hlae_exe || '';
+  $('#setOutputDir').value = data.output_dir || data.settings?.output_dir || '';
   const encs = (data.ffmpeg?.encoders || []).join(', ');
   $('#diagBox').innerHTML = `
     <div><strong>FFmpeg:</strong> ${escapeHtml(data.ffmpeg?.version || 'Bulunamadı')}</div>
@@ -803,7 +806,7 @@ function startShutterViz() {
       ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
     }
 
-    const blend = Math.max(2, Math.min(20, Math.round((state.virtualFps / state.outputFps) * (state.shutterAngle / 360))));
+    const blend = blendCount();
     const spread = (state.shutterAngle / 360) * 0.65;
 
     for (let i = 0; i < blend; i++) {
@@ -840,13 +843,37 @@ function startShutterViz() {
 }
 
 /* ---------- Studio Controls & Summary ---------- */
+// Same formula as backend/motion_blur.py
+function blendCount() {
+  return Math.max(2, Math.min(60, Math.round((state.virtualFps / state.outputFps) * (state.shutterAngle / 360))));
+}
+
+// Blur strength is the time the shutter stays open, not the angle. 360° at 120 FPS is only half of 360° at 60 FPS.
+function setOutputFps(fps) {
+  const openTime = state.shutterAngle / state.outputFps;
+  state.outputFps = fps;
+  setShutter(openTime * fps);
+}
+
+function setShutter(angle) {
+  const slider = $('#shutterSlider');
+  slider.value = String(Math.round(angle / 15) * 15);
+  state.shutterAngle = Number(slider.value); // the slider keeps it inside its own limits
+}
+
 function updateSummary() {
   const p = getActivePlayer();
   const sel = getSelectedClips();
   const track = getActiveTrack();
-  const blend = Math.max(2, Math.min(20, Math.round((state.virtualFps / state.outputFps) * (state.shutterAngle / 360))));
+  const blend = blendCount();
 
-  $('#blendReadout').textContent = `${blend} alt-kare blend`;
+  const blurMs = (blend / state.virtualFps) * 1000;
+  $('#blendReadout').textContent = `${blend} alt-kare · ${blurMs.toFixed(1)} ms blur`;
+  const hint = $('#blurHint');
+  hint.textContent = blurMs < 10
+    ? 'Blur zayıf: hızlı flick\'ler keskin görünür. Shutter açısını yükselt.'
+    : blurMs > 25 ? 'Çok ağır blur: hareket ederken rakipler seçilmeyebilir.' : 'Blur sinematik aralıkta (60 FPS\'te 360° ile aynı ya da yakın).';
+  hint.classList.toggle('warn', blurMs < 10);
   $('#shutterVal').textContent = `${state.shutterAngle}°`;
   $('#shutterVizLabel').textContent = `${state.virtualFps} FPS · ${state.shutterAngle}° · ${state.blurCurve}`;
 
@@ -890,7 +917,7 @@ function initStudioControls() {
   });
 
   $('#shutterSlider').addEventListener('input', (e) => { state.shutterAngle = Number(e.target.value); updateSummary(); });
-  $('#outputFpsSelect').addEventListener('change', (e) => { state.outputFps = Number(e.target.value); updateSummary(); });
+  $('#outputFpsSelect').addEventListener('change', (e) => { setOutputFps(Number(e.target.value)); updateSummary(); });
   $('#blurCurveSelect').addEventListener('change', (e) => { state.blurCurve = e.target.value; updateSummary(); });
   $('#qualityModeSelect').addEventListener('change', (e) => { state.qualityMode = e.target.value; });
   $('#aspectSelect').addEventListener('change', (e) => { state.aspect = e.target.value; updateSummary(); });
@@ -1015,7 +1042,7 @@ async function handleBlender3D() {
         render_preview: true,
       }),
     });
-    toast('Blender 3D (.blend + motion-blur MP4) kuyruğa eklendi!', 'ok');
+    toast(clips.length > 1 ? 'Blender 3D kuyruğa eklendi (yalnız ilk seçili klip).' : 'Blender 3D sahnesi kuyruğa eklendi!', 'ok');
     switchTab('renders');
     startPolling();
   } catch (e) { toast(e.message, 'err'); }
@@ -1027,6 +1054,7 @@ async function handleBlenderFinalize() {
     toast('Önce Kuyruk & Çıktı içinde işlenecek gerçek bir CS2 MP4 klibi olmalı.', 'err');
     return;
   }
+  const engine = $('#finalizeEngineSelect').value;
   const player = getActivePlayer();
   const clips = getSelectedClips();
   const firstClip = clips[0];
@@ -1036,16 +1064,18 @@ async function handleBlenderFinalize() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         source_filename: latestVid.filename,
+        engine,
+        encoder: state.encoder,
         player_name: player?.name || 'Player',
         kills: firstClip?.kills || [],
         clip_start_tick: firstClip?.start_tick || 0,
         bloom_mix: 0.35,
         shutter_angle: state.shutterAngle,
-        virtual_fps: state.virtualFps,
-        add_killfeed: true,
+        // HLAE recordings already show CS2's own killfeed
+        add_killfeed: !/_CS2_\d+fps_/.test(latestVid.filename),
       }),
     });
-    toast('AgX + Fog Glow Bloom + Otomatik Killfeed işlemi başlatıldı!', 'ok');
+    toast(engine === 'blender' ? 'Gerçek Blender AgX işlemi başlatıldı.' : 'Film görünümü + bloom işlemi başlatıldı.', 'ok');
     switchTab('renders');
     startPolling();
   } catch (e) { toast(e.message, 'err'); }
@@ -1296,6 +1326,7 @@ function renderJobs() {
         </div>
         <progress class="job-progress" max="100" value="${j.progress || 0}" aria-label="Render ilerlemesi">${j.progress || 0}%</progress>
         ${j.error ? `<div class="small" style="color:var(--red)">${escapeHtml(j.error)}</div>` : ''}
+        ${(j.logs || []).length ? `<div class="small muted">${escapeHtml([...j.logs].reverse().find((l) => l.startsWith('[Uyarı]')) || j.logs[j.logs.length - 1])}</div>` : ''}
       </div>
     `).join('');
   }

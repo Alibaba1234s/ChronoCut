@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from .config import RENDERS_DIR, load_settings
+from .config import get_output_dir, load_settings
 
 
 def _find_s2fm_tools_dir() -> Path | None:
@@ -28,7 +28,7 @@ def generate_s2fm_shot_sheet(
 ) -> dict[str, Any]:
     """Create a clean copy-ready Turkish shot sheet for staging selected CS2 kills in S2FM."""
     safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", f"{player_name}_{map_name}").strip("_")[:42]
-    out_file = RENDERS_DIR / f"S2FM_ShotSheet_{safe_slug}.txt"
+    out_file = get_output_dir() / f"S2FM_ShotSheet_{safe_slug}.txt"
 
     lines = [
         "====================================================================",

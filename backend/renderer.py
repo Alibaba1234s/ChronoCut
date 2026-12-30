@@ -11,13 +11,20 @@ import threading
 import time
 import uuid
 import zipfile
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
-from .config import CACHE_DIR, RENDERS_DIR, UPLOADS_DIR, detect_ffmpeg_info, load_settings
-from .music_engine import analyze_audio_file, resolve_music_path
+from . import jobproc
+from .config import CACHE_DIR, detect_ffmpeg_info, find_output_file, get_output_dir, is_own_output, load_settings, output_dirs
+from .hlae_capture import (
+    MIN_FREE_GB, TICKRATE, capture_cfg_lines, find_hook_dll, free_gb, plan_takes, pov_lock_script, scan_frames, sequence_input,
+)
+from .jobproc import JobCancelled
+from .motion_blur import accumulate_filter, blend_count, fast_blur_filter, flow_workers, optical_flow_blur, shutter_weights
+from .music_engine import align_music, analyze_audio_file, describe_alignment, music_duration, resolve_music_path
 
 JOBS_FILE = CACHE_DIR / "jobs.json"
 _jobs_lock = threading.Lock()
@@ -60,6 +67,8 @@ def get_job(job_id: str) -> dict[str, Any] | None:
 def _update_job(job_id: str, **fields: Any) -> None:
     with _jobs_lock:
         if job_id in _jobs:
+            if _jobs[job_id].get("cancelled"):
+                return  # a worker that is still winding down must not revive a cancelled job
             _jobs[job_id].update(fields)
             _jobs[job_id]["updated_at"] = time.time()
             _save_jobs()
@@ -72,22 +81,6 @@ def _append_log(job_id: str, line: str) -> None:
             logs.append(line)
             if len(logs) > 80:
                 _jobs[job_id]["logs"] = logs[-80:]
-
-
-def _shutter_weights(n: int, curve: str = "gaussian") -> str:
-    """Compute normalized FFmpeg tmix weights matching heavy CSChrono-style shutter curves."""
-    n = max(2, min(20, n))
-    if curve == "linear":
-        w = [1.0] * n
-    elif curve == "trail":
-        # Rich smooth trailing motion blur (sharpest current frame, long silky trail)
-        w = [math.exp(-((n - 1 - i) * 0.22)) for i in range(n)]
-    else:
-        # Wide filmic bell-curve shutter — heavy silky blend across ALL sub-frames
-        mid = (n - 1) / 2.0
-        sigma = max(1.5, n / 1.45)
-        w = [math.exp(-0.5 * ((i - mid) / sigma) ** 2) for i in range(n)]
-    return " ".join(f"{val:.3f}" for val in w)
 
 
 COLOR_GRADES: dict[str, str] = {
@@ -315,12 +308,7 @@ def _probe_duration(path: Path) -> float:
         return 6.0
 
 
-def _build_motion_blur_filter(
-    virtual_fps: int,
-    output_fps: int,
-    shutter_angle: int,
-    blur_curve: str,
-    quality_mode: str,
+def _build_look_filter(
     aspect: str,
     color_grade: str,
     vignette: bool,
@@ -329,55 +317,41 @@ def _build_motion_blur_filter(
     target_w: int,
     target_h: int,
 ) -> str:
-    """Build FFmpeg video filterchain for true 600–900 FPS shutter-angle motion blur."""
-    # Sub-frames per output frame
-    raw_ratio = max(2, int(round(virtual_fps / max(1, output_fps))))
-    shutter_frac = max(0.25, min(1.0, shutter_angle / 360.0))
-    blend_frames = max(2, min(15, int(round(raw_ratio * shutter_frac))))
-    weights = _shutter_weights(blend_frames, blur_curve)
-
+    """Framing, colour, beat flash and vignette: everything that follows the motion blur."""
     filters: list[str] = []
-
-    # Step 1: Upsample motion to virtual 300/600/750/900 FPS
-    interp_fps = min(300, max(120, output_fps * blend_frames))
-    if quality_mode == "optical_flow":
-        # True bidirectional motion-compensated optical flow (silkiest!)
-        filters.append(f"minterpolate=fps={interp_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1")
-    else:
-        # High-speed blend interpolation (dramatically faster while retaining silky shutter blur!)
-        filters.append(f"framerate=fps={interp_fps}:interp_start=0:interp_end=255:scene=8.2")
-
-    # Step 2: Weighted shutter-angle accumulation (tmix) → downsample to output_fps
-    filters.append(f"tmix=frames={blend_frames}:weights='{weights}'")
-    filters.append(f"fps={output_fps}")
-
-    # Step 3: Aspect Ratio reframing
-    if aspect == "9:16":
-        filters.append(f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase,crop={target_w}:{target_h}")
-    elif aspect == "21:9":
-        filters.append(f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase,crop={target_w}:{target_h}")
-    elif aspect == "4:3":
-        # CS2 classic 4:3 (1440x1080) — clean center crop/scale
+    if aspect in ("9:16", "21:9", "4:3"):
         filters.append(f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase,crop={target_w}:{target_h}")
     else:
         filters.append(f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:black")
 
-    # Step 4: Color grade
     cg = COLOR_GRADES.get(color_grade, COLOR_GRADES["cschrono"])
     if cg and cg != "null":
         filters.append(cg)
 
-    # Step 5: Subtle beat-synced impact flash (on first ~8 strong beats)
+    # Subtle beat-synced impact flash (on the first strong beats)
     if kill_flash and beat_times:
         expr_terms = [f"if(between(t,{bt:.2f},{bt + 0.14:.2f}),0.16*(1-(t-{bt:.2f})/0.14),0)" for bt in beat_times[:10]]
-        expr = "+".join(expr_terms)
-        filters.append(f"eq=brightness='{expr}':eval=frame")
+        filters.append(f"eq=brightness='{'+'.join(expr_terms)}':eval=frame")
 
-    # Step 6: Cinematic vignette
     if vignette:
         filters.append("vignette=angle=PI/5")
 
     return ",".join(filters)
+
+
+def _has_audio(path: Path) -> bool:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return False
+    try:
+        chk = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=8,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        return "audio" in (chk.stdout or "")
+    except Exception:
+        return False
 
 
 def create_hlae_bundle(
@@ -390,7 +364,8 @@ def create_hlae_bundle(
     """Generate a ready-to-run CS2 + HLAE 600–900 FPS recording CFG/BAT bundle & ZIP archive."""
     settings = load_settings()
     jid = job_id or uuid.uuid4().hex[:10]
-    bundle_dir = RENDERS_DIR / f"hlae_{jid}"
+    out_dir = get_output_dir()
+    bundle_dir = out_dir / f"hlae_{jid}"
     bundle_dir.mkdir(parents=True, exist_ok=True)
 
     virtual_fps = int(options.get("virtual_fps", 600))
@@ -399,165 +374,174 @@ def create_hlae_bundle(
     blur_curve = str(options.get("blur_curve", "gaussian"))
     color_grade = str(options.get("color_grade", "cschrono"))
     hide_hud = bool(options.get("clean_hud", True))
-    music_id = options.get("music_id")
-    music_path = resolve_music_path(music_id)
+    music_path = resolve_music_path(options.get("music_id"))
+    w_res, h_res = _aspect_dims(str(options.get("aspect", "16:9")))
+    blend_frames = blend_count(virtual_fps, output_fps, shutter_angle)
 
-    aspect = str(options.get("aspect", "16:9"))
-    w_res, h_res = (1440, 1080) if aspect == "4:3" else ((1080, 1920) if aspect == "9:16" else ((1920, 822) if aspect == "21:9" else (1920, 1080)))
-    blend_frames = max(2, min(15, int(round((virtual_fps / max(1, output_fps)) * (shutter_angle / 360.0)))))
-    weights = _shutter_weights(blend_frames, blur_curve)
+    safe_player = re.sub(r'["%;&|<>^!\r\n]', "", player_name).strip() or "Player"
+    file_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", player_name).strip("_")[:40] or "player"
+    cs2_exe = settings.get("cs2_exe") or ""
+    hlae_exe = settings.get("hlae_exe") or ""
+    demo_name_safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", demo_path.name)
+    try:
+        hook_dll = str(find_hook_dll(hlae_exe)) if hlae_exe else ""
+    except FileNotFoundError:
+        hook_dll = ""  # the .bat explains what to install
 
-    safe_player = player_name.replace('"', "").replace(";", "")
-    cs2_exe = settings.get("cs2_exe") or r"C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike Global Offensive\game\bin\win64\cs2.exe"
-    hlae_exe = settings.get("hlae_exe") or r"C:\HLAE\HLAE.exe"
-    demo_name_safe = demo_path.name
-
-    # 1. CS2/HLAE Auto-Record CFG
+    # 1. The same recording script as the automatic mode. @PAKET@ becomes the real folder when the .bat runs,
+    #    so the ZIP can be extracted anywhere.
+    takes = plan_takes(clips)
+    account_id = _steamid64_to_accountid(str(clips[0].get("player_steamid", "")))
+    (bundle_dir / "chronocut_pov_lock.js").write_text(pov_lock_script(player_name, 0, account_id), encoding="utf-8")
     cfg_lines = [
-        f"// =============================================================",
-        f"// CHRONOCUT - CS2 + HLAE {virtual_fps} FPS Recording Script",
-        f"// Player: {safe_player}",
-        f"// Demo: {demo_name_safe}",
-        f"// Selected Clips: {len(clips)} | Output: {output_fps} FPS | Shutter: {shutter_angle}°",
-        f"// =============================================================",
-        "",
-        "sv_cheats 1",
-        "tv_nochat 1",
-        "cl_draw_only_deathnotices 1" if hide_hud else "cl_draw_only_deathnotices 0",
-        "cl_drawhud_force_radar -1",
-        "spec_show_xray 0",
-        "mp_display_kill_assists 0",
-        "snd_mute_losefocus 0",
-        "engine_no_focus_sleep 0",
-        f"host_framerate {virtual_fps}",
-        "",
-        "// HLAE Stream Setup (600-900 FPS capture)",
-        f'mirv_streams record name "{bundle_dir / "captured"}"',
-        "mirv_streams settings add normal cc_main",
-        "mirv_streams settings edit cc_main forceHud 0" if hide_hud else "mirv_streams settings edit cc_main forceHud 1",
-        f"mirv_streams settings edit cc_main fps {virtual_fps}",
-        "mirv_streams record startMovieWav 1",
-        "",
-        "// Jump & record helpers per selected moment:",
+        f"// Oyuncu: {safe_player} | Demo: {demo_name_safe} | {len(takes)} kayit | {virtual_fps} -> {output_fps} FPS",
+        *capture_cfg_lines(takes, virtual_fps, hide_hud, "@PAKET@/captured", "@PAKET@/chronocut_pov_lock.js", account_id, 0),
     ]
+    (bundle_dir / "chronocut_record.cfg").write_text("\n".join(cfg_lines), encoding="utf-8")
 
     preview_lines = [
         f"// CHRONOCUT - Hızlı Demo İzleme / Jump Listesi ({safe_player})",
-        f'// Kullanım: CS2 konsolda "playdemo {demo_name_safe}" ardından "exec chronocut_jumps"',
+        f'// Kullanım: CS2 konsolda "playdemo replays/{demo_name_safe}" ardından "exec chronocut_jumps"',
         "sv_cheats 1",
         "cl_draw_only_deathnotices 1",
         "spec_show_xray 0",
         "",
     ]
-
     for i, c in enumerate(clips, start=1):
-        st_tick = int(c["start_tick"])
-        en_tick = int(c["end_tick"])
-        title = c.get("title", f"Clip {i}")
-        cfg_lines.extend([
-            f"// --- Clip {i}: {title} ({c.get('duration_sec', 6)}s) ---",
-            f'alias cc_clip{i} "demo_gototick {st_tick}; spec_player \\"{safe_player}\\"; echo [ChronoCut] Recording Clip {i}: {title}; mirv_streams record start"',
-            f'alias cc_stop{i} "mirv_streams record end; echo [ChronoCut] Finished Clip {i}"',
-            f"// End tick: {en_tick}",
-            "",
-        ])
-        preview_lines.extend([
-            f'alias k{i} "demo_gototick {st_tick}; spec_player \\"{safe_player}\\"; demo_resume; echo [{i}] {title}"',
-        ])
+        title = re.sub(r'[";]', "", str(c.get("title", f"Clip {i}")))
+        preview_lines.append(
+            f'alias k{i} "demo_gototick {int(c["start_tick"])}; spec_player {safe_player}; demo_resume; echo [{i}] {title}"'
+        )
+    preview_lines += ["", 'echo "[ChronoCut] Kliplere atlamak icin konsola k1, k2, k3... yazin!"']
+    (bundle_dir / "chronocut_jumps.cfg").write_text("\n".join(preview_lines), encoding="utf-8")
 
-    if clips:
-        cfg_lines.append("// İlk klibe otomatik atla:")
-        cfg_lines.append("cc_clip1")
-        preview_lines.append("")
-        preview_lines.append('echo "[ChronoCut] Kliplere atlamak icin konsola k1, k2, k3... yazin!"')
-
-    cfg_path = bundle_dir / "chronocut_record.cfg"
-    cfg_path.write_text("\n".join(cfg_lines), encoding="utf-8")
-
-    jumps_path = bundle_dir / "chronocut_jumps.cfg"
-    jumps_path.write_text("\n".join(preview_lines), encoding="utf-8")
-
-    # 2. One-click FFmpeg 600/900 FPS -> 60 FPS Motion-Blur Blend BAT
+    # 2. Raw frames -> motion blur, one MP4 per take. Works with any frame format HLAE wrote.
     cg = COLOR_GRADES.get(color_grade, COLOR_GRADES["cschrono"])
-    music_copy_name = ""
+    vf = accumulate_filter(virtual_fps, output_fps, shutter_angle, blur_curve)
+    if cg and cg != "null":
+        vf += "," + cg
+    vf += ",vignette=angle=PI/5"
+    music_name = ""
     if music_path and music_path.is_file():
-        music_copy_name = music_path.name
         try:
-            shutil.copy2(music_path, bundle_dir / music_copy_name)
-        except Exception:
-            music_copy_name = ""
+            music_name = "muzik" + music_path.suffix.lower()
+            shutil.copy2(music_path, bundle_dir / music_name)
+        except OSError:
+            music_name = ""
+    if music_name:
+        audio_in, audio_out = f'-i "%~dp0{music_name}"', '-map 0:v -map 1:a -af "volume=0.85,apad" -c:a aac -b:a 192k -shortest'
+    else:
+        audio_in, audio_out = "", ""
 
-    audio_args = f'-i "{music_copy_name}" -shortest -af "afade=t=out:st=10:d=2,volume=0.85"' if music_copy_name else ""
     blend_bat = f"""@echo off
+setlocal
 chcp 65001 >nul
-echo ================================================================
-echo   CHRONOCUT - {virtual_fps} FPS -^> {output_fps} FPS Motion Blur Blender
-echo   Oyuncu: {safe_player}  ^|  Shutter: {shutter_angle} derece ({blend_frames} kare blend)
-echo ================================================================
-echo.
-set "SEQ_DIR=%~dp0captured"
-if not exist "%SEQ_DIR%" (
-  echo [!] Once HLAE ile kayit alin. "captured" klasorundeki kareler otomatik islenecek.
+echo CHRONOCUT - {virtual_fps} FPS -^> {output_fps} FPS Motion Blur ({blend_frames} kare)
+where ffmpeg >nul 2>nul
+if errorlevel 1 (
+  echo [!] FFmpeg bulunamadi. ChronoCut - Araclar ve Kurulum sekmesinden kur.
   pause
   exit /b 1
 )
-ffmpeg -y -framerate {virtual_fps} -i "%SEQ_DIR%\\take0000\\normal\\%05d.tga" {audio_args} ^
-  -vf "tmix=frames={blend_frames}:weights='{weights}',fps={output_fps},{cg},vignette=angle=PI/5" ^
-  -c:v libx264 -preset slow -crf 15 -pix_fmt yuv420p ^
-  "%~dp0{safe_player.replace(' ', '_')}_{virtual_fps}fps_blur.mp4"
-echo.
-echo [OK] Render tamamlandi!
+if not exist "%~dp0captured" (
+  echo [!] Once run_hlae_record.bat ile kayit al.
+  pause
+  exit /b 1
+)
+set /a N=0
+for /r "%~dp0captured" %%F in (00000.*) do call :blend "%%~dpF" "%%~xF"
+if %N%==0 echo [!] "captured" klasorunde kare bulunamadi.
 pause
-"""
-    blend_path = bundle_dir / "blend_600fps.bat"
-    blend_path.write_text(blend_bat, encoding="utf-8")
+exit /b 0
 
-    # 3. One-click HLAE Launcher BAT
-    hlae_bat = f"""@echo off
+:blend
+if /i "%~2"==".wav" exit /b 0
+set /a N+=1
+set "OUT=%~dp0{file_slug}_{virtual_fps}fps_%N%.mp4"
+ffmpeg -y -v error -stats -framerate {virtual_fps} -i "%~1%%05d%~2" {audio_in} -vf "{vf}" {audio_out} -c:v libx264 -preset slow -crf 15 -pix_fmt yuv420p "%OUT%"
+if errorlevel 1 (echo [!] Kayit %N% islenemedi.) else (echo [OK] "%OUT%")
+exit /b 0
+"""
+    (bundle_dir / "blend_600fps.bat").write_text(blend_bat, encoding="utf-8", newline="\r\n")
+
+    # 3. One-click recorder. Every path is absolute and checked before anything starts.
+    hlae_bat = rf"""@echo off
+setlocal
 chcp 65001 >nul
-echo CHRONOCUT - CS2 + HLAE Baslatici
+echo CHRONOCUT - CS2 + HLAE Kayit
 set "HLAE={hlae_exe}"
+set "HOOK={hook_dll}"
 set "CS2={cs2_exe}"
-if not exist "%HLAE%" (
-  echo [!] HLAE.exe bulunamadi: %HLAE%
-  echo Indirme adresi: https://github.com/advancedfx/advancedfx/releases
-  echo Kurduktan sonra ChronoCut Ayarlar bolumunden HLAE yolunu secin.
+set "DEMO={demo_path.resolve()}"
+set "PAKET=%~dp0"
+if not exist "%HLAE%" goto hlae_yok
+if not exist "%HOOK%" goto hlae_yok
+if not exist "%CS2%" (
+  echo [!] cs2.exe bulunamadi: "%CS2%"
+  echo ChronoCut Ayarlar bolumunden CS2 yolunu sec ve paketi yeniden uret.
   pause
   exit /b 1
 )
-start "" "%HLAE%" -customLoader -noGui -autoStart -hookDllPath "%~dp0..\\..\\tools\\HLAE\\x64\\AfxHookSource2.dll" -programPath "%CS2%" -cmdLine "-steam -insecure +sv_lan 1 -console -sw -w {w_res} -h {h_res} -afxDisableSteamStorage +exec chronocut_record.cfg"
-"""
-    hlae_bat_path = bundle_dir / "run_hlae_record.bat"
-    hlae_bat_path.write_text(hlae_bat, encoding="utf-8")
+tasklist /FI "IMAGENAME eq cs2.exe" /NH | "%SystemRoot%\System32\find.exe" /i "cs2.exe" >nul
+if not errorlevel 1 (
+  echo [!] CS2 acik. Once oyunu kapat, sonra bu dosyayi yeniden calistir.
+  pause
+  exit /b 1
+)
+for %%I in ("%CS2%\..\..\..\csgo") do set "CSGO=%%~fI"
+if not exist "%CSGO%\cfg" mkdir "%CSGO%\cfg"
+if not exist "%CSGO%\replays" mkdir "%CSGO%\replays"
+if not exist "%CSGO%\replays\{demo_name_safe}" copy /y "%DEMO%" "%CSGO%\replays\{demo_name_safe}" >nul
+if not exist "%CSGO%\replays\{demo_name_safe}" (
+  echo [!] Demo bulunamadi: "%DEMO%"
+  pause
+  exit /b 1
+)
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$p=$env:PAKET.TrimEnd('\').Replace('\','/'); $t=[IO.File]::ReadAllText($env:PAKET+'chronocut_record.cfg').Replace('@PAKET@',$p); [IO.File]::WriteAllText($env:CSGO+'\cfg\chronocut_record.cfg',$t)"
+if errorlevel 1 (
+  echo [!] Kayit dosyasi CS2 klasorune yazilamadi: "%CSGO%\cfg"
+  pause
+  exit /b 1
+)
+start "" "%HLAE%" -customLoader -noGui -autoStart -hookDllPath "%HOOK%" -programPath "%CS2%" -cmdLine "-steam -insecure +sv_lan 1 -console -sw -w {w_res} -h {h_res} -afxDisableSteamStorage +playdemo replays/{demo_name_safe} +exec chronocut_record.cfg"
+echo CS2 aciliyor. Kayit bitince oyun kendisi kapanir, sonra blend_600fps.bat dosyasini calistir.
+pause
+exit /b 0
 
-    # 4. Copy-ready Turkish README
+:hlae_yok
+echo [!] HLAE bulunamadi: "%HLAE%"
+echo ChronoCut - Araclar ve Kurulum sekmesinden HLAE kur, sonra paketi yeniden uret.
+pause
+exit /b 1
+"""
+    (bundle_dir / "run_hlae_record.bat").write_text(hlae_bat, encoding="utf-8", newline="\r\n")
+
+    # 4. Turkish guide
     readme = f"""CHRONOCUT — CS2 + HLAE {virtual_fps} FPS KAYIT PAKETI
 =================================================
 Oyuncu   : {safe_player}
 Demo     : {demo_name_safe}
-Klip     : {len(clips)} secili an
-Hedef    : {virtual_fps} FPS yakalama -> {output_fps} FPS sinematik Motion Blur ({shutter_angle}° shutter)
+Kayıt    : {len(takes)}
+Hedef    : {virtual_fps} FPS yakalama -> {output_fps} FPS ({shutter_angle}° shutter, {blend_frames} kare)
 
-ADIM 1: HIZLI DEMO IZLEME (HLAE olmadan bile calisir!)
-  1. "chronocut_jumps.cfg" dosyasini CS2 klasorundeki game/csgo/cfg/ icine kopyalayin.
-  2. CS2 konsolda: playdemo replays/{demo_name_safe}
-  3. Ardindan: exec chronocut_jumps
-  4. Kliplere tek tusla atlamak icin: k1, k2, k3... yazin!
+KAYIT
+  1. ZIP'i bir klasöre çıkart. Ham kareler çok yer kaplar, en az 50 GB boş diski olan bir yer seç.
+  2. CS2 açıksa kapat, "run_hlae_record.bat" dosyasına çift tıkla.
+     Demoyu ve ayar dosyasını CS2 klasörüne kendisi kopyalar, kayıt bitince oyun kapanır.
+     Oyun -insecure ile açılır. Çevrimiçi oynamadan önce CS2'yi normal şekilde yeniden başlat.
+  3. "blend_600fps.bat" dosyasına çift tıkla. Her kayıt için bir MP4 çıkar.
+  4. Videolar tamamsa "captured" klasörünü silebilirsin.
 
-ADIM 2: GERCEK {virtual_fps} FPS MOTION BLUR KAYDI (CSChrono Kalitesi)
-  1. HLAE (advancedfx) kuruluysa "chronocut_record.cfg" dosyasini game/csgo/cfg/ icine atin.
-  2. "run_hlae_record.bat" calistirin (her zaman -insecure modu guvenlik icindir!).
-  3. Kayit bittiginde "blend_600fps.bat" dosyasina cift tiklayin.
-  4. FFmpeg, {virtual_fps} FPS kareleri {blend_frames} alt-kare {blur_curve} shutter egrisiyle birlestirip
-     tereyagi gibi {output_fps} FPS MP4 ciktisi uretir!
+YALNIZ İZLEMEK İÇİN (HLAE gerekmez)
+  1. "chronocut_jumps.cfg" dosyasını game/csgo/cfg/ içine kopyala.
+  2. CS2 konsolunda: playdemo replays/{demo_name_safe}
+  3. Sonra: exec chronocut_jumps  (k1, k2, k3... yazınca o ana atlar)
 
-Not: Elindeki mevcut 60/120 FPS MP4 ekran kaydini dogrudan ChronoCut arayuzune yukleyerek
-     HLAE kurmadan da aninda 600-900 FPS hissedilen Motion Blur render alabilirsin.
+Paket bu bilgisayardaki HLAE ve CS2 yollarıyla üretildi. Yollar değişirse paketi yeniden üret.
 """
     (bundle_dir / "OKUBENI_TR.txt").write_text(readme, encoding="utf-8")
 
-    # 5. Zip everything neatly
-    zip_path = RENDERS_DIR / f"chronocut_hlae_{jid}.zip"
+    zip_path = out_dir / f"chronocut_hlae_{jid}.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for f in bundle_dir.iterdir():
             if f.is_file():
@@ -569,7 +553,7 @@ Not: Elindeki mevcut 60/120 FPS MP4 ekran kaydini dogrudan ChronoCut arayuzune y
         "zip_path": str(zip_path),
         "zip_url": f"/api/renders/download/{zip_path.name}",
         "zip_filename": zip_path.name,
-        "cfg_content": "\n".join(cfg_lines),
+        "cfg_content": "\n".join(cfg_lines).replace("@PAKET@", str(bundle_dir).replace("\\", "/")),
         "jumps_content": "\n".join(preview_lines),
         "clips_count": len(clips),
     }
@@ -603,7 +587,7 @@ def start_video_render_job(payload: dict[str, Any]) -> dict[str, Any]:
 
     safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", f"{player_name}_{badge}_{virtual_fps}fps").strip("_")[:48]
     out_filename = f"{safe_slug}_{job_id}.mp4"
-    out_path = RENDERS_DIR / out_filename
+    out_path = get_output_dir() / out_filename
 
     job_record = {
         "id": job_id,
@@ -632,7 +616,10 @@ def start_video_render_job(payload: dict[str, Any]) -> dict[str, Any]:
         _save_jobs()
 
     def worker() -> None:
+        from .montage_fx import probe_fps
+
         tmp_files: list[Path] = []
+        flow_dir = CACHE_DIR / f"flow_{job_id}"
         try:
             _update_job(job_id, status="running", progress=5, stage="Hazırlanıyor...")
             _append_log(job_id, f"[ChronoCut] İş başlatıldı: {virtual_fps} FPS -> {output_fps} FPS ({shutter_angle}° {blur_curve})")
@@ -666,7 +653,12 @@ def start_video_render_job(payload: dict[str, Any]) -> dict[str, Any]:
                     raise FileNotFoundError(f"Kaynak video bulunamadı: {source_video_path}")
 
             total_dur = _probe_duration(src_path)
-            eff_dur = trim_duration if (trim_duration > 0.5 and trim_duration < total_dur) else max(0.5, total_dur - trim_start)
+            if trim_start >= total_dur - 0.1:
+                raise ValueError(f"Başlangıç ({trim_start:.1f} sn) videonun süresinden ({total_dur:.1f} sn) uzun.")
+            eff_dur = total_dur - trim_start
+            if trim_duration > 0.5:
+                eff_dur = min(eff_dur, trim_duration)
+            src_fps = probe_fps(src_path)
 
             # Resolve music & analyze beats for kill-flash sync
             music_path = resolve_music_path(music_id)
@@ -675,11 +667,13 @@ def start_video_render_job(payload: dict[str, Any]) -> dict[str, Any]:
             if music_path and music_path.is_file():
                 _update_job(job_id, progress=24, stage="Müzik BPM ve beat noktaları analiz ediliyor...")
                 analysis = analyze_audio_file(music_path, bins=100)
-                if align_to_drop and analysis.get("drop_sec", 0) > 1.0:
-                    # Place drop nicely ~1.2s into the clip
-                    music_offset = max(0.0, float(analysis["drop_sec"]) - 1.2)
+                if align_to_drop:
+                    # A plain video has no kill data: aim at 35% of the clip, between 1 and 5 seconds
+                    hit = align_music(analysis, min(5.0, max(1.0, eff_dur * 0.35)), eff_dur, music_duration(music_path))
+                    music_offset = hit["offset"]
+                    _append_log(job_id, f"[Müzik Hizalama] {describe_alignment(hit)}")
                 beat_times = [round(b - music_offset, 2) for b in analysis.get("beats", []) if 0.2 <= (b - music_offset) <= eff_dur]
-                _append_log(job_id, f"[Müzik] {music_path.name} | ~{analysis.get('bpm')} BPM | Drop offset: {music_offset:.2f}s")
+                _append_log(job_id, f"[Müzik] {music_path.name} | ~{analysis.get('bpm')} BPM | Müzik {music_offset:.2f}. saniyeden başlıyor")
 
             # Optional HUD overlay PNG
             overlay_path: Path | None = None
@@ -695,16 +689,41 @@ def start_video_render_job(payload: dict[str, Any]) -> dict[str, Any]:
             enc_args = _select_encoder(str(payload.get("encoder", "auto")))
             _append_log(job_id, f"[Encoder] {' '.join(enc_args[:2])}")
 
-            _update_job(job_id, progress=32, stage=f"FFmpeg {virtual_fps} FPS Motion Blur işleniyor...")
+            n_blend = blend_count(virtual_fps, output_fps, shutter_angle)
+            flow_path: Path | None = None
+            if quality_mode == "optical_flow":
+                _append_log(job_id, f"[Optical Flow] {src_fps:g} FPS kaynak -> 240 FPS akış -> {virtual_fps} FPS -> {output_fps} FPS | {n_blend} alt-kare | {flow_workers()} paralel işlem")
+                _update_job(job_id, progress=26, stage="Optical Flow hesaplanıyor (yavaş ama en temiz sonuç)...")
+                last = [0]
+
+                def flow_progress(frac: float) -> None:
+                    pct = 26 + int(frac * 54)
+                    if pct > last[0]:
+                        last[0] = pct
+                        _update_job(job_id, progress=pct, stage=f"Optical Flow hesaplanıyor... %{int(frac * 100)}")
+
+                flow_path = optical_flow_blur(
+                    job_id, ffmpeg_bin, src_path, trim_start, eff_dur, src_fps, virtual_fps, output_fps,
+                    shutter_angle, blur_curve, max(1080, target_h), flow_dir, flow_progress,
+                )
+            else:
+                _append_log(job_id, f"[Motion Blur] {src_fps:g} FPS kaynak -> {virtual_fps} FPS -> {output_fps} FPS | {n_blend} alt-kare")
+            base_pct = 80 if flow_path else 32
+            _update_job(job_id, progress=base_pct, stage=f"FFmpeg {virtual_fps} FPS Motion Blur işleniyor...")
 
             cmd: list[str] = [ffmpeg_bin, "-y", "-hide_banner", "-progress", "pipe:1", "-nostats"]
             if trim_start > 0:
-                cmd += ["-ss", f"{trim_start:.2f}"]
-            cmd += ["-i", str(src_path)]
-            if trim_duration > 0.5:
-                cmd += ["-t", f"{trim_duration:.2f}"]
+                cmd += ["-ss", f"{trim_start:.3f}"]
+            cmd += ["-t", f"{eff_dur:.3f}", "-i", str(src_path)]
 
             input_idx = 1
+            blur_src = "[0:v]"
+            blur_steps = fast_blur_filter(virtual_fps, output_fps, shutter_angle, blur_curve, src_fps) + ","
+            if flow_path:
+                cmd += ["-i", str(flow_path)]
+                blur_src = f"[{input_idx}:v]"
+                blur_steps = ""
+                input_idx += 1
             overlay_idx = -1
             if overlay_path and overlay_path.is_file():
                 cmd += ["-i", str(overlay_path)]
@@ -721,10 +740,7 @@ def start_video_render_job(payload: dict[str, Any]) -> dict[str, Any]:
 
             if mode == "compare_preview":
                 # Side-by-side comparison: Left = HAM 60 FPS | Right = 600-900 FPS MOTION BLUR
-                mb_chain = _build_motion_blur_filter(
-                    virtual_fps, output_fps, shutter_angle, blur_curve, quality_mode,
-                    "16:9", color_grade, vignette, kill_flash, beat_times, target_w, target_h,
-                )
+                look = _build_look_filter("16:9", color_grade, vignette, kill_flash, beat_times, target_w, target_h)
                 half_w = target_w // 2
                 # Generate left/right label overlay
                 lbl_path = CACHE_DIR / f"cmp_{job_id}.png"
@@ -743,25 +759,25 @@ def start_video_render_job(payload: dict[str, Any]) -> dict[str, Any]:
                 img.save(lbl_path, "PNG")
                 cmd += ["-i", str(lbl_path)]
                 cmp_idx = input_idx
+                split = "[0:v]null[raw];" if flow_path else "[0:v]split=2[raw][blur_in];"
+                if not flow_path:
+                    blur_src = "[blur_in]"
                 fc = (
-                    f"[0:v]split=2[raw][blur_in];"
-                    f"[raw]scale={target_w}:{target_h},crop={half_w}:{target_h}:0:0[left];"
-                    f"[blur_in]{mb_chain},crop={half_w}:{target_h}:{half_w}:0[right];"
+                    split
+                    + f"[raw]fps={output_fps},scale={target_w}:{target_h},crop={half_w}:{target_h}:0:0[left];"
+                    f"{blur_src}{blur_steps}{look},crop={half_w}:{target_h}:{half_w}:0[right];"
                     f"[left][right]hstack=inputs=2[stk];"
                     f"[stk][{cmp_idx}:v]overlay=0:0[vout]"
                 )
                 v_map = "[vout]"
                 if music_idx >= 0:
-                    fc += f";[{music_idx}:a]volume={music_volume:.2f},afade=t=in:st=0:d=0.4,afade=t=out:st={max(0.5, eff_dur - 1.2):.2f}:d=1.2[aout]"
+                    fc += f";[{music_idx}:a]volume={music_volume:.2f},afade=t=in:st=0:d=0.4,afade=t=out:st={max(0.5, eff_dur - 1.2):.2f}:d=1.2,apad[aout]"
                     a_map = "[aout]"
                 else:
                     a_map = None
             else:
-                mb_chain = _build_motion_blur_filter(
-                    virtual_fps, output_fps, shutter_angle, blur_curve, quality_mode,
-                    aspect, color_grade, vignette, kill_flash, beat_times, target_w, target_h,
-                )
-                fc_parts = [f"[0:v]{mb_chain}[vb]"]
+                look = _build_look_filter(aspect, color_grade, vignette, kill_flash, beat_times, target_w, target_h)
+                fc_parts = [f"{blur_src}{blur_steps}{look}[vb]"]
                 if overlay_idx >= 0:
                     fc_parts.append(f"[vb][{overlay_idx}:v]overlay=0:0[vout]")
                     v_map = "[vout]"
@@ -769,18 +785,12 @@ def start_video_render_job(payload: dict[str, Any]) -> dict[str, Any]:
                     v_map = "[vb]"
 
                 a_map = None
-                if music_idx >= 0:
-                    # Check if source video has audio stream
-                    has_src_audio = False
-                    if mode == "video_blur":
-                        ffp = shutil.which("ffprobe")
-                        if ffp:
-                            chk = subprocess.run(
-                                [ffp, "-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(src_path)],
-                                capture_output=True, text=True, timeout=5,
-                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                            )
-                            has_src_audio = "audio" in (chk.stdout or "")
+                has_src_audio = mode == "video_blur" and _has_audio(src_path)
+                if has_src_audio and music_idx < 0:
+                    # No music chosen: keep the recording's own sound
+                    fc_parts.append(f"[0:a]volume={game_volume:.2f}[aout]")
+                    a_map = "[aout]"
+                elif music_idx >= 0:
                     if has_src_audio and game_volume > 0.02:
                         fc_parts.append(
                             f"[0:a]volume={game_volume:.2f}[ga];"
@@ -789,7 +799,7 @@ def start_video_render_job(payload: dict[str, Any]) -> dict[str, Any]:
                         )
                     else:
                         fc_parts.append(
-                            f"[{music_idx}:a]volume={music_volume:.2f},afade=t=in:st=0:d=0.35,afade=t=out:st={max(0.5, eff_dur - 1.2):.2f}:d=1.2[aout]"
+                            f"[{music_idx}:a]volume={music_volume:.2f},afade=t=in:st=0:d=0.35,afade=t=out:st={max(0.5, eff_dur - 1.2):.2f}:d=1.2,apad[aout]"
                         )
                     a_map = "[aout]"
                 fc = ";".join(fc_parts)
@@ -799,30 +809,13 @@ def start_video_render_job(payload: dict[str, Any]) -> dict[str, Any]:
                 cmd += ["-map", a_map, "-c:a", "aac", "-b:a", "192k", "-shortest"]
             cmd += enc_args + ["-movflags", "+faststart", str(out_path)]
 
-            proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
+            def on_line(line: str) -> None:
+                if line.startswith("out_time_us=") and line[12:].isdigit():
+                    sec = int(line[12:]) / 1_000_000.0
+                    pct = min(97, int(base_pct + (sec / max(0.5, eff_dur)) * (97 - base_pct)))
+                    _update_job(job_id, progress=pct, stage=f"Render ediliyor... ({sec:.1f}s / {eff_dur:.1f}s)")
 
-            # Parse FFmpeg -progress stdout
-            assert proc.stdout is not None
-            for raw_line in proc.stdout:
-                line = raw_line.strip()
-                if line.startswith("out_time_us="):
-                    try:
-                        us = int(line.split("=", 1)[1])
-                        sec = us / 1_000_000.0
-                        pct = min(97, max(32, int(32 + (sec / max(0.5, eff_dur)) * 65)))
-                        _update_job(job_id, progress=pct, stage=f"Render ediliyor... ({sec:.1f}s / {eff_dur:.1f}s)")
-                    except Exception:
-                        pass
-                elif line == "progress=end":
-                    break
-
-            stderr_out = proc.stderr.read() if proc.stderr else ""
-            ret = proc.wait(timeout=180)
-            if ret != 0:
-                raise RuntimeError(f"FFmpeg hatası (kod {ret}): {stderr_out[-400:]}")
+            jobproc.run(job_id, cmd, timeout=6 * 3600, check=True, on_line=on_line)
 
             size_mb = round(out_path.stat().st_size / (1024 * 1024), 2) if out_path.is_file() else 0.0
             _append_log(job_id, f"[Tamamlandı] {out_filename} ({size_mb} MB)")
@@ -835,14 +828,15 @@ def start_video_render_job(payload: dict[str, Any]) -> dict[str, Any]:
                 output_path=str(out_path),
             )
         except Exception as e:
-            _append_log(job_id, f"[HATA] {e}")
-            _update_job(job_id, status="failed", progress=100, stage="Hata oluştu", error=str(e))
+            _fail_job(job_id, e, out_path)
         finally:
+            shutil.rmtree(flow_dir, ignore_errors=True)
             for tf in tmp_files:
                 try:
                     tf.unlink(missing_ok=True)
                 except Exception:
                     pass
+            jobproc.finish(job_id)
 
     threading.Thread(target=worker, daemon=True).start()
     return dict(job_record)
@@ -902,18 +896,6 @@ def install_hlae_official() -> dict[str, Any]:
     }
 
 
-def _is_cs2_running() -> bool:
-    try:
-        res = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq cs2.exe", "/NH"],
-            capture_output=True, text=True, timeout=5,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-        return "cs2.exe" in (res.stdout or "").lower()
-    except Exception:
-        return False
-
-
 def _steamid64_to_accountid(steamid: str) -> int | None:
     try:
         s = str(steamid).strip()
@@ -926,24 +908,31 @@ def _steamid64_to_accountid(steamid: str) -> int | None:
     return None
 
 
-def _kill_cs2_if_running() -> None:
-    try:
-        subprocess.run(
-            ["taskkill", "/F", "/IM", "cs2.exe"],
-            capture_output=True, timeout=5,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-    except Exception:
-        pass
+def _fail_job(job_id: str, error: Exception, out_path: Path | None = None) -> None:
+    """Record a failed or cancelled job and remove its half-written output."""
+    if out_path is not None:
+        try:
+            out_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if isinstance(error, JobCancelled) or jobproc.is_cancelled(job_id):
+        _append_log(job_id, "[İptal] İş durduruldu, geçici dosyalar silindi.")
+        return
+    _append_log(job_id, f"[HATA] {error}")
+    _update_job(job_id, status="failed", progress=100, stage="Hata oluştu", error=str(error))
 
 
-_cancel_flags: set[str] = set()
+START_LIMIT = 300.0  # seconds CS2 may take to load the demo and record its first frame
+STALL_LIMIT = 240.0  # seconds without a new frame before a recording counts as stuck
 
 
 def cancel_job(job_id: str) -> bool:
-    _cancel_flags.add(job_id)
-    _kill_cs2_if_running()
-    _update_job(job_id, status="failed", stage="Kullanıcı tarafından iptal edildi", error="İptal edildi")
+    """Stop one job and only the processes it started. A CS2 the user opened keeps running."""
+    job = get_job(job_id)
+    if not job or job.get("status") not in ("queued", "running"):
+        return False
+    _update_job(job_id, status="failed", stage="Kullanıcı tarafından iptal edildi", error="İptal edildi", cancelled=True)
+    jobproc.cancel(job_id)
     return True
 
 
@@ -958,6 +947,9 @@ def start_hlae_auto_render_job(payload: dict[str, Any]) -> dict[str, Any]:
         raise FileNotFoundError("HLAE henüz kurulu değil. 'HLAE Otomatik Kur' butonuna basarak tek tıkla kurabilirsin.")
     if not cs2_exe or not Path(cs2_exe).is_file():
         raise FileNotFoundError("cs2.exe yolu bulunamadı. Ayarlar'dan kontrol edin.")
+
+    if jobproc.running_cs2_pids():
+        raise RuntimeError("CS2 şu anda açık. Kayıt kendi CS2 penceresini açar, önce oyunu kapat. (ChronoCut senin açtığın oyunu kapatmaz.)")
 
     demo_id = str(payload.get("demo_id", ""))
     demo_path = resolve_demo_path(demo_id)
@@ -984,7 +976,7 @@ def start_hlae_auto_render_job(payload: dict[str, Any]) -> dict[str, Any]:
     job_id = uuid.uuid4().hex[:10]
     safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", f"{player_name}_CS2_{virtual_fps}fps_{aspect.replace(':','x')}").strip("_")[:50]
     out_filename = f"{safe_slug}_{job_id}.mp4"
-    out_path = RENDERS_DIR / out_filename
+    out_path = get_output_dir() / out_filename
 
     job_record = {
         "id": job_id,
@@ -1013,9 +1005,12 @@ def start_hlae_auto_render_job(payload: dict[str, Any]) -> dict[str, Any]:
         _save_jobs()
 
     def worker() -> None:
-        capture_dir = RENDERS_DIR / f"hlae_auto_{job_id}"
+        capture_dir = out_path.parent / f"hlae_auto_{job_id}"
         capture_dir.mkdir(parents=True, exist_ok=True)
         cfg_file: Path | None = None
+        cfg_name = ""
+        launched = claimed = False
+        before: set[int] = set()
         try:
             _update_job(job_id, status="running", progress=6, stage="AfxHookSource2 CFG hazırlanıyor...")
 
@@ -1031,180 +1026,65 @@ def start_hlae_auto_render_job(payload: dict[str, Any]) -> dict[str, Any]:
             if demo_path.resolve() != target_demo.resolve() and not target_demo.is_file():
                 shutil.copy2(demo_path, target_demo)
 
-            sorted_clips = sorted(clips, key=lambda c: int(c["start_tick"]))
-            safe_player = player_name.replace('"', "").replace(";", "").replace("\n", "")
-            acct_id = _steamid64_to_accountid(player_steamid or str(sorted_clips[0].get("player_steamid", "")))
+            takes = plan_takes(clips)
+            if len(takes) < len(clips):
+                _append_log(job_id, f"[Plan] Birbirine değen klipler birleştirildi: {len(clips)} klip -> {len(takes)} kayıt")
+            acct_id = _steamid64_to_accountid(player_steamid or str(takes[0]["clip"].get("player_steamid", "")))
             raw_uid = payload.get("player_user_id")
             try:
                 target_slot_idx = (int(raw_uid) + 1) if raw_uid is not None and int(raw_uid) >= 0 else 0
             except Exception:
                 target_slot_idx = 0
 
-            cap_str = str(capture_dir).replace("\\", "/")
-
-            # Write bulletproof HLAE AfxHookSource2 JS POV-Lock Script!
-            # Avoids ALL broken nested quote / Unicode spec_player issues by matching inside Source 2 directly
-            # and keeping OBS_MODE_IN_EYE (first-person) locked on every single frame!
             pov_js_path = capture_dir / "chronocut_pov_lock.js"
-            pov_js_str = str(pov_js_path).replace("\\", "/")
-            js_target_name = json.dumps(player_name)
-            js_target_acct = int(acct_id) if acct_id else 0
-            js_code = f"""'use strict';
-{{
-  const ID = 'chronocut_pov_lock';
-  const TARGET_NAME = {js_target_name};
-  const TARGET_SLOT = {target_slot_idx};
-  const TARGET_ACCT = {js_target_acct};
-  if (globalThis[ID]) {{ try {{ globalThis[ID].off(); }} catch (e) {{}} }}
-  let resolvedIdx = TARGET_SLOT > 0 ? TARGET_SLOT : 0;
-  let lastResolveTick = -1;
-  let frameCounter = 0;
-
-  function findTargetController() {{
-    const norm = (s) => String(s || '').trim().toLowerCase();
-    const want = norm(TARGET_NAME);
-    // 1. Exact name match among active player controllers 1..64
-    for (let i = 1; i <= 64; i++) {{
-      try {{
-        const ent = mirv.getEntityFromIndex(i);
-        if (ent && ent.isPlayerController()) {{
-          const pname = norm(ent.getSanitizedPlayerName());
-          if (want && pname && (pname === want || pname.includes(want) || want.includes(pname))) {{
-            return i;
-          }}
-        }}
-      }} catch (e) {{}}
-    }}
-    // 2. Fallback to demo user_id + 1 slot index
-    if (TARGET_SLOT >= 1 && TARGET_SLOT <= 64) {{
-      try {{
-        const ent = mirv.getEntityFromIndex(TARGET_SLOT);
-        if (ent && ent.isPlayerController()) return TARGET_SLOT;
-      }} catch (e) {{}}
-    }}
-    return resolvedIdx;
-  }}
-
-  const listener = mirv.events.clientFrameStageNotify.on(ID, (e) => {{
-    if (e.isBefore) return;
-    frameCounter++;
-    // Resolve target slot periodically
-    if (resolvedIdx <= 0 || frameCounter - lastResolveTick > 180) {{
-      const found = findTargetController();
-      if (found > 0) {{
-        resolvedIdx = found;
-        lastResolveTick = frameCounter;
-      }}
-    }}
-    if (resolvedIdx <= 0) return;
-
-    // Force lock onto target player & first-person IN-EYE view (OBS_MODE_IN_EYE == 2)
-    // Self-corrects between spec_mode 1 and spec_mode 4 if CS2 patch changes the enum!
-    let needSpec = (frameCounter % 30 === 1);
-    let needMode = false;
-    try {{
-      const localCtrl = mirv.getEntityFromSplitScreenPlayer(0);
-      const targetCtrl = mirv.getEntityFromIndex(resolvedIdx);
-      if (localCtrl) {{
-        const localPawn = mirv.getEntityFromIndex(mirv.getHandleEntryIndex(localCtrl.getPlayerPawnHandle()));
-        if (localPawn) {{
-          const obsMode = localPawn.getObserverMode();
-          if (obsMode !== 2) needMode = true;
-          const obsIdx = mirv.getHandleEntryIndex(localPawn.getObserverTargetHandle());
-          if (targetCtrl) {{
-            const tgtIdx = mirv.getHandleEntryIndex(targetCtrl.getPlayerPawnHandle());
-            if (obsIdx !== tgtIdx) needSpec = true;
-          }} else if (obsIdx <= 0) {{
-            needSpec = true;
-          }}
-        }}
-      }}
-    }} catch (err) {{}}
-
-    if (needSpec) {{
-      try {{ mirv.exec(`spec_player ${{resolvedIdx}}`); }} catch (err) {{}}
-      if (TARGET_ACCT > 0 && frameCounter % 90 === 1) {{
-        try {{ mirv.exec(`spec_lock_to_accountid ${{TARGET_ACCT}}`); }} catch (err) {{}}
-      }}
-    }}
-    if (needMode) {{
-      // Alternate between spec_mode 1 and spec_mode 4 until engine confirms OBS_MODE_IN_EYE (2)
-      const tryMode = (Math.floor(frameCounter / 15) % 2 === 0) ? 1 : 4;
-      try {{ mirv.exec(`spec_mode ${{tryMode}}`); }} catch (err) {{}}
-    }}
-  }});
-  globalThis[ID] = listener;
-  mirv.message(`[ChronoCut] POV Lock loaded for slot=${{TARGET_SLOT}} name=${{TARGET_NAME}}\\n`);
-}}
-"""
-            pov_js_path.write_text(js_code, encoding="utf-8")
-
-            # Clean AfxHookSource2 (CS2) CFG — ZERO nested quotes inside mirv_cmd!
-            lines = [
-                f"// ChronoCut CS2 AfxHookSource2 {virtual_fps} FPS Film Auto-Capture",
-                "sv_cheats 1",
-                "tv_nochat 1",
-                "r_show_build_info 0",
-                "cl_trueview_show_status 0",
-                "cl_draw_only_deathnotices 1" if clean_hud else "cl_draw_only_deathnotices 0",
-                "cl_drawhud_force_radar -1",
-                "cl_drawhud_force_teamid_overhead -1",
-                "spec_show_xray 0",
-                "snd_mute_losefocus 0",
-                "engine_no_focus_sleep 0",
-                "host_framerate 0",
-                "host_timescale 1",
-                "mirv_snd_timescale 1",
-                "mirv_cmd clear",
-                f'mirv_script_load "{pov_js_str}"',
-                f'mirv_streams record name "{cap_str}"',
-                "mirv_streams record screen enabled 1",
-                "mirv_streams record startMovieWav 1",
-                "hideconsole",
-            ]
-            if acct_id:
-                lines.append(f"spec_lock_to_accountid {acct_id}")
-            if target_slot_idx > 0:
-                lines.append(f"spec_player {target_slot_idx}")
-            lines.append("spec_mode 1")
-
-            warmup_jump = max(128, int(sorted_clips[0]["start_tick"]) - 192)
-            for idx, c in enumerate(sorted_clips):
-                st = max(192, int(c["start_tick"]))
-                en = max(st + 128, int(c["end_tick"]))
-                # Re-ensure script lock & clean UI right before recording starts (NO nested quotes!)
-                pre_lock = max(128, st - 48)
-                lines.append(f'mirv_cmd addAtTick {pre_lock} "hideconsole"')
-                lines.append(
-                    f'mirv_cmd addAtTick {st} "host_framerate {virtual_fps}; host_timescale 0; mirv_streams record start"'
-                )
-                if idx < len(sorted_clips) - 1:
-                    nxt = max(128, int(sorted_clips[idx + 1]["start_tick"]) - 160)
-                    lines.append(
-                        f'mirv_cmd addAtTick {en} "mirv_streams record end; host_framerate 0; host_timescale 1; demo_gototick {nxt}"'
-                    )
-                else:
-                    lines.append(
-                        f'mirv_cmd addAtTick {en} "mirv_streams record end; host_framerate 0; host_timescale 1"'
-                    )
-                    lines.append(f'mirv_cmd addAtTick {en + 48} "quit"')
-
-            lines.append(f'mirv_cmd addAtTick 64 "demoui; hideconsole; r_show_build_info 0; cl_trueview_show_status 0; demo_gototick {warmup_jump}; demo_resume"')
-            lines.append("demo_resume")
-
+            pov_js_path.write_text(pov_lock_script(player_name, target_slot_idx, acct_id), encoding="utf-8")
+            lines = capture_cfg_lines(
+                takes, virtual_fps, clean_hud,
+                str(capture_dir).replace("\\", "/"), str(pov_js_path).replace("\\", "/"), acct_id, target_slot_idx,
+            )
             cfg_name = f"chronocut_auto_{job_id}.cfg"
             cfg_file = cfg_dir / cfg_name
             cfg_file.write_text("\n".join(lines), encoding="utf-8")
-            _append_log(job_id, f"[CFG] {cfg_file} ({w_res}x{h_res}, {len(sorted_clips)} klip, slot={target_slot_idx}, acct={acct_id})")
+            _append_log(job_id, f"[CFG] {cfg_file} ({w_res}x{h_res}, {len(takes)} kayıt, slot={target_slot_idx}, acct={acct_id})")
 
+            hook_dll = find_hook_dll(hlae_exe)
             hlae_dir = Path(hlae_exe).resolve().parent
-            hook_dll = hlae_dir / "x64" / "AfxHookSource2.dll"
-            if not hook_dll.is_file():
-                hook_dll = next(hlae_dir.rglob("AfxHookSource2.dll"), None)
-            if not hook_dll or not hook_dll.is_file():
-                raise FileNotFoundError("AfxHookSource2.dll HLAE klasöründe bulunamadı.")
 
-            # Official CS2 HLAE launch flags (-sw windowed so Source 2 renders without hogging exclusive fullscreen)
+            # Everything FFmpeg needs is settled before CS2 opens, so a bad setup fails early
+            ffmpeg_bin = shutil.which("ffmpeg")
+            if not ffmpeg_bin:
+                raise RuntimeError("FFmpeg bulunamadı.")
+            enc_args = _select_encoder(str(payload.get("encoder", "auto")))
+            blend_frames = blend_count(virtual_fps, output_fps, shutter_angle)
+            vf_parts = [accumulate_filter(virtual_fps, output_fps, shutter_angle, blur_curve)]
+            cg = COLOR_GRADES.get(color_grade, COLOR_GRADES["cschrono"])
+            if cg and cg != "null":
+                vf_parts.append(cg)
+            if vignette:
+                vf_parts.append("vignette=angle=PI/5")
+            vf_parts.append(f"scale={w_res}:{h_res}:force_original_aspect_ratio=increase,crop={w_res}:{h_res}")
+            _append_log(job_id, f"[Motion Blur] {virtual_fps}->{output_fps} FPS | {shutter_angle}° | {blend_frames} alt-kare blend ({blur_curve})")
+
+            def encode_take(number: int, folder: Path) -> Path | None:
+                """One finished take -> MP4, then its raw frames are deleted to free the disk."""
+                frames = scan_frames(folder).get(folder, [])
+                seg = capture_dir / f"seg_{number}.mp4"
+                if len(frames) < 5:
+                    return None
+                cmd = [ffmpeg_bin, "-y", "-v", "error", "-framerate", str(virtual_fps), *sequence_input(folder, frames)]
+                wav = next(folder.glob("*.wav"), None) or next(folder.parent.glob("*.wav"), None)
+                if wav:
+                    cmd += ["-i", str(wav), "-af", f"volume={game_volume:.2f},apad", "-c:a", "aac", "-b:a", "192k", "-shortest"]
+                cmd += ["-vf", ",".join(vf_parts), *enc_args, str(seg)]
+                res = jobproc.run(job_id, cmd, timeout=2 * 3600)
+                if res.returncode != 0 or not seg.is_file():
+                    raise RuntimeError(f"Kayıt {number} videoya çevrilemedi: {res.stderr[-300:]}")
+                for name in frames:
+                    (folder / name).unlink(missing_ok=True)
+                _append_log(job_id, f"[Kayıt {number}] {len(frames)} kare -> {seg.name}, ham kareler silindi")
+                return seg
+
+            # Official CS2 HLAE launch flags (-sw windowed so Source 2 renders without exclusive fullscreen)
             cmdline = (
                 f"-steam -insecure +sv_lan 1 -console -sw -w {w_res} -h {h_res} "
                 f"-afxDisableSteamStorage +playdemo replays/{target_demo.name} +exec {cfg_name}"
@@ -1218,120 +1098,102 @@ def start_hlae_auto_render_job(payload: dict[str, Any]) -> dict[str, Any]:
                 "-programPath", str(Path(cs2_exe).resolve()),
                 "-cmdLine", cmdline,
             ]
+            _append_log(job_id, f"[Disk] {capture_dir.anchor} sürücüsünde {free_gb(capture_dir):.0f} GB boş")
             _append_log(job_id, f"[HLAE] Başlatılıyor ({virtual_fps} FPS, {w_res}x{h_res})...")
             _update_job(job_id, progress=12, stage="CS2 + HLAE başlatılıyor (demo yüklenmesi 20–40 sn sürebilir)...")
 
-            subprocess.Popen(hlae_cmd, cwd=str(hlae_dir))
+            jobproc.check_cancelled(job_id)
+            before = jobproc.running_cs2_pids()
+            launched = True
+            jobproc.track(job_id, subprocess.Popen(hlae_cmd, cwd=str(hlae_dir)))
 
-            # BUG FIX: Wait for cs2.exe itself (NOT just the HLAE.exe loader stub which exits in ~3 seconds!)
-            spawn_deadline = time.time() + 45.0
-            cs2_seen = False
-            while time.time() < spawn_deadline:
-                if job_id in _cancel_flags:
-                    return
-                if _is_cs2_running():
-                    cs2_seen = True
-                    _append_log(job_id, "[CS2] cs2.exe çalışıyor — demo yüklenip klipler kaydedilecek.")
-                    break
-                time.sleep(1.0)
+            # HLAE.exe is only a loader and exits early, so wait for the cs2.exe it started
+            deadline = time.time() + 60.0
+            while not jobproc.claim_cs2(job_id, before, cfg_name):
+                if time.time() > deadline:
+                    raise RuntimeError("cs2.exe 60 saniye içinde başlatılamadı. Steam açık mı kontrol edin.")
+                jobproc.sleep(job_id, 1.0)
+            claimed = True
+            _append_log(job_id, "[CS2] cs2.exe çalışıyor — demo yüklenip klipler kaydedilecek.")
 
-            if not cs2_seen:
-                raise RuntimeError("cs2.exe 45 saniye içinde başlatılamadı. Steam açık mı kontrol edin.")
-
-            # Now monitor cs2.exe until it finishes all clips and executes 'quit'
-            start_t = time.time()
-            while _is_cs2_running():
-                if job_id in _cancel_flags:
-                    return
-                elapsed = int(time.time() - start_t)
-                frame_count = (
-                    sum(1 for _ in capture_dir.rglob("*.tga"))
-                    + sum(1 for _ in capture_dir.rglob("*.bmp"))
-                    + sum(1 for _ in capture_dir.rglob("*.png"))
-                    + sum(1 for _ in capture_dir.rglob("*.jpg"))
-                    + sum(1 for _ in capture_dir.rglob("*.jpeg"))
-                )
-                if frame_count == 0:
-                    stage = f"CS2 demo yüklüyor / klibe atlıyor... ({elapsed}sn)"
-                else:
-                    stage = f"Gerçek CS2 kareleri yakalanıyor ({virtual_fps} FPS — kayıt anında yavaş görünmesi normal!): {frame_count} kare ({elapsed}sn)"
-                _update_job(job_id, progress=min(68, 16 + min(52, frame_count // 12)), stage=stage)
-                time.sleep(2.0)
-
-            time.sleep(2.0)
-            if cfg_file and cfg_file.is_file():
+            start_t = last_change = time.time()
+            seen: dict[Path, int] = {}      # frames seen per take, also after they were deleted
+            encoding: dict[Path, Future] = {}
+            size_logged = False
+            with ThreadPoolExecutor(max_workers=1) as pool:
                 try:
-                    cfg_file.unlink(missing_ok=True)
-                except Exception:
-                    pass
+                    while jobproc.owned_cs2_running(job_id):
+                        now = time.time()
+                        folders = scan_frames(capture_dir)
+                        before_count = sum(seen.values())
+                        for folder, frames in folders.items():
+                            seen[folder] = max(seen.get(folder, 0), len(frames))
+                        frame_count = sum(seen.values())
+                        if frame_count != before_count:
+                            last_change = now
 
-            # Collect captured take folders containing frames
-            take_dirs: list[tuple[Path, str]] = []
-            for pat in ("*.tga", "*.bmp", "*.png", "*.jpg", "*.jpeg"):
-                for folder in sorted({p.parent for p in capture_dir.rglob(pat)}):
-                    take_dirs.append((folder, pat[1:]))
-            if not take_dirs:
-                # Check if raw avi/mp4/mkv were recorded directly
-                direct_vids = sorted(list(capture_dir.rglob("*.avi")) + list(capture_dir.rglob("*.mp4")) + list(capture_dir.rglob("*.mkv")))
-                if not direct_vids:
+                        if not size_logged and frame_count > 60:
+                            folder, frames = next(iter(folders.items()))
+                            need = (folder / frames[0]).stat().st_size * virtual_fps * max(t["end"] - t["start"] for t in takes) / TICKRATE / 1024 ** 3
+                            _append_log(job_id, f"[Disk] En uzun kayıt ham haliyle yaklaşık {need:.0f} GB, boş alan {free_gb(capture_dir):.0f} GB")
+                            size_logged = True
+
+                        # Every take except the one being recorded is complete: encode it and free its space now
+                        for folder in sorted(seen, key=str)[:-1]:
+                            if folder not in encoding:
+                                encoding[folder] = pool.submit(encode_take, sorted(seen, key=str).index(folder) + 1, folder)
+                        for fut in encoding.values():
+                            if fut.done():
+                                fut.result()
+
+                        if free_gb(capture_dir) < MIN_FREE_GB:
+                            raise RuntimeError(
+                                f"Disk doldu ({MIN_FREE_GB:.0f} GB altına indi), kayıt durduruldu. Daha kısa klip ya da daha düşük FPS seç "
+                                "veya Ayarlar'dan çıktı klasörünü daha boş bir diske al."
+                            )
+                        if now - last_change > (STALL_LIMIT if frame_count else START_LIMIT):
+                            if not frame_count:
+                                raise RuntimeError(
+                                    "CS2 açıldı ama hiç kare kaydedilmedi. CS2 yeni güncellendiyse HLAE henüz uyumlu olmayabilir: "
+                                    "Araçlar & Kurulum sekmesinden HLAE'yi güncelle. Eski demolar da yeni CS2 sürümünde açılmayabilir."
+                                )
+                            _append_log(job_id, "[Uyarı] Kayıt uzun süre ilerlemedi. CS2 kapatıldı, eldeki kareler işleniyor.")
+                            jobproc.kill_owned_cs2(job_id)
+
+                        elapsed = int(now - start_t)
+                        if frame_count == 0:
+                            stage = f"CS2 demo yüklüyor / klibe atlıyor... ({elapsed}sn)"
+                        else:
+                            stage = f"Gerçek CS2 kareleri yakalanıyor ({virtual_fps} FPS — kayıt anında yavaş görünmesi normal!): {frame_count} kare ({elapsed}sn)"
+                        _update_job(job_id, progress=min(68, 16 + min(52, frame_count // 12)), stage=stage)
+                        jobproc.sleep(job_id, 2.0)
+                except BaseException:
+                    jobproc.kill_owned_cs2(job_id)  # before the pool waits for its encoder
+                    raise
+
+                jobproc.sleep(job_id, 1.0)
+                for folder, frames in scan_frames(capture_dir).items():
+                    seen.setdefault(folder, len(frames))
+                if not seen:
                     raise RuntimeError(
-                        "CS2 kapandı ancak capture klasöründe kare bulunamadı. "
-                        "AfxHookSource2 / CS2 konsol çıktısını kontrol edin."
+                        "CS2 kapandı ama hiç kare kaydedilmedi. CS2 yeni güncellendiyse Araçlar & Kurulum sekmesinden "
+                        "HLAE'yi güncelle, sonra yeniden dene."
                     )
+                order = sorted(seen, key=str)
+                _update_job(job_id, progress=72, stage=f"FFmpeg {virtual_fps} FPS → {output_fps} FPS ağır Motion Blur işleniyor...")
+                for folder in order:
+                    if folder not in encoding:
+                        encoding[folder] = pool.submit(encode_take, order.index(folder) + 1, folder)
+                results = [encoding[folder].result() for folder in order]
 
-            _update_job(job_id, progress=72, stage=f"FFmpeg {virtual_fps} FPS → {output_fps} FPS ağır Motion Blur işleniyor...")
-            blend_frames = max(2, min(20, int(round((virtual_fps / max(1, output_fps)) * (shutter_angle / 360.0)))))
-            weights = _shutter_weights(blend_frames, blur_curve)
-            _append_log(job_id, f"[Motion Blur] {virtual_fps}->{output_fps} FPS | {shutter_angle}° | {blend_frames} alt-kare blend ({blur_curve})")
-            cg = COLOR_GRADES.get(color_grade, COLOR_GRADES["cschrono"])
-            vf_parts = [f"tmix=frames={blend_frames}:weights='{weights}'", f"fps={output_fps}"]
-            if cg and cg != "null":
-                vf_parts.append(cg)
-            if vignette:
-                vf_parts.append("vignette=angle=PI/5")
-            vf_parts.append(f"scale={w_res}:{h_res}:force_original_aspect_ratio=increase,crop={w_res}:{h_res}")
-
-            ffmpeg_bin = shutil.which("ffmpeg")
-            if not ffmpeg_bin:
-                raise RuntimeError("FFmpeg bulunamadı.")
-            enc_args = _select_encoder(str(payload.get("encoder", "auto")))
-
-            seg_paths: list[Path] = []
-            for ti, (tdir, ext) in enumerate(take_dirs, start=1):
-                seg = capture_dir / f"seg_{ti}.mp4"
-                files_sorted = sorted(tdir.glob(f"*{ext}"))
-                if len(files_sorted) < 5:
-                    continue
-                first_name = files_sorted[0].name
-                m_num = re.search(r"(\d+)", first_name)
-                if m_num:
-                    digits = len(m_num.group(1))
-                    seq_pattern = re.sub(r"\d+", f"%0{digits}d", first_name, count=1)
-                    start_num = int(m_num.group(1))
-                else:
-                    seq_pattern = f"%05d{ext}"
-                    start_num = 0
-
-                # Include real CS2 wav audio from take folder if HLAE recorded it!
-                take_wav = next(tdir.glob("*.wav"), None) or next(tdir.parent.glob("*.wav"), None)
-                cmd = [
-                    ffmpeg_bin, "-y",
-                    "-framerate", str(virtual_fps),
-                    "-start_number", str(start_num),
-                    "-i", str(tdir / seq_pattern),
-                ]
-                if take_wav and take_wav.is_file():
-                    cmd += ["-i", str(take_wav), "-af", f"volume={game_volume:.2f}", "-c:a", "aac", "-b:a", "192k", "-shortest"]
-                cmd += ["-vf", ",".join(vf_parts), *enc_args, str(seg)]
-
-                res = subprocess.run(cmd, capture_output=True, text=True, timeout=600,
-                                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-                if res.returncode == 0 and seg.is_file():
-                    seg_paths.append(seg)
-                    _append_log(job_id, f"[Segment {ti}] {len(files_sorted)} kare -> {seg.name}")
-
-            if not seg_paths:
+            # Keep each video paired with its own take, even if one take came out empty
+            pairs = [(seg, takes[i]) for i, seg in enumerate(results) if seg and i < len(takes)]
+            if not pairs:
                 raise RuntimeError("Yakalanan kareler MP4'e dönüştürülemedi.")
+            if len(pairs) < len(takes):
+                _append_log(job_id, f"[Uyarı] {len(takes)} kayıttan {len(pairs)} tanesi alınabildi.")
+            seg_paths = [seg for seg, _ in pairs]
+            used = [t for _, t in pairs]
 
             _update_job(job_id, progress=88, stage="PGL Major oyuncu rozeti, geçişler & ses birleştiriliyor...")
             from .montage_fx import assemble_montage_with_transitions
@@ -1341,7 +1203,7 @@ def start_hlae_auto_render_job(payload: dict[str, Any]) -> dict[str, Any]:
             if bool(payload.get("show_hud", True)) and seg_paths:
                 try:
                     badge_png = capture_dir / "pgl_badge.png"
-                    first_tag = str(sorted_clips[0].get("tags", ["HIGHLIGHT"])[0] if sorted_clips[0].get("tags") else "HIGHLIGHT")
+                    first_tag = str((used[0]["clip"].get("tags") or ["HIGHLIGHT"])[0])
                     first_team = str(payload.get("player_team", "T"))
                     render_pgl_player_badge(badge_png, player_name, team=first_team, clip_tag=first_tag, video_w=w_res, video_h=h_res)
                     seg1_badged = capture_dir / "seg_1_badged.mp4"
@@ -1350,26 +1212,19 @@ def start_hlae_auto_render_job(payload: dict[str, Any]) -> dict[str, Any]:
                         "-filter_complex", "[1:v]fade=t=in:st=0:d=0.25:alpha=1,fade=t=out:st=3.2:d=0.5:alpha=1[bdg];[0:v][bdg]overlay=0:0:shortest=0:eof_action=pass[vb]",
                         "-map", "[vb]", "-map", "0:a?", *enc_args, "-c:a", "copy", str(seg1_badged),
                     ]
-                    bres = subprocess.run(b_cmd, capture_output=True, text=True, timeout=120,
-                                          creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                    bres = jobproc.run(job_id, b_cmd)
                     if bres.returncode == 0 and seg1_badged.is_file():
                         seg_paths[0] = seg1_badged
-                except Exception:
-                    pass
-
-            kill_times_per_seg: list[list[float]] = []
-            for c in sorted_clips:
-                st_t = max(192, int(c["start_tick"]))
-                offsets = c.get("kill_offsets_sec")
-                if not offsets:
-                    offsets = [round((int(k["tick"]) - st_t) / 64.0, 2) for k in c.get("kills", []) if int(k["tick"]) >= st_t]
-                kill_times_per_seg.append([float(x) for x in offsets])
+                except JobCancelled:
+                    raise
+                except Exception as e:
+                    _append_log(job_id, f"[Uyarı] Oyuncu rozeti eklenemedi: {e}")
 
             music_path = resolve_music_path(music_id)
-            music_offset = 0.0
+            analysis = None
             if music_path and music_path.is_file() and align_to_drop:
-                an = analyze_audio_file(music_path, bins=100)
-                music_offset = max(0.0, float(an.get("drop_sec", 0.0)) - 1.2)
+                analysis = analyze_audio_file(music_path, bins=100)
+            info: dict[str, Any] = {}
 
             assemble_montage_with_transitions(
                 seg_paths=seg_paths,
@@ -1377,7 +1232,8 @@ def start_hlae_auto_render_job(payload: dict[str, Any]) -> dict[str, Any]:
                 enc_args=enc_args,
                 transition_style=str(payload.get("transition_style", "auto")),
                 transition_dur=float(payload.get("transition_dur", 0.36)),
-                kill_times_per_seg=kill_times_per_seg,
+                kill_times_per_seg=[t["kill_times"] for t in used],
+                seg_scores=[t["rank"] for t in used],
                 enable_fx=bool(payload.get("enable_montage_fx", True)),
                 punch_zoom=bool(payload.get("punch_zoom", True)),
                 camera_shake=bool(payload.get("camera_shake", True)),
@@ -1386,25 +1242,41 @@ def start_hlae_auto_render_job(payload: dict[str, Any]) -> dict[str, Any]:
                 rgb_pulse=bool(payload.get("rgb_pulse", True)),
                 add_sfx=bool(payload.get("add_sfx", False)),
                 music_path=music_path,
-                music_offset=music_offset,
+                music_analysis=analysis,
                 music_volume=music_volume,
                 game_volume=game_volume,
                 work_dir=capture_dir / "montage_work",
+                output_fps=output_fps,
+                job_id=job_id,
+                info=info,
             )
+            if info.get("alignment"):
+                _append_log(job_id, f"[Müzik Hizalama] {describe_alignment(info['alignment'])} (kayıt {info['alignment']['best_segment']})")
 
             size_mb = round(out_path.stat().st_size / (1024 * 1024), 2)
             _append_log(job_id, f"[Tamamlandı] {out_filename} ({size_mb} MB)")
-            # Automatically clean up huge raw TGA/BMP frame dumps after final MP4 succeeds
-            try:
-                shutil.rmtree(capture_dir, ignore_errors=True)
-            except Exception:
-                pass
             _update_job(job_id, status="done", progress=100, stage=f"Tamamlandı ({size_mb} MB)", size_mb=size_mb, output_path=str(out_path))
         except Exception as e:
-            _append_log(job_id, f"[HATA] {e}")
-            _update_job(job_id, status="failed", progress=100, stage="Hata oluştu", error=str(e))
+            if launched and not claimed:
+                # Cancelled while HLAE was still starting the game: catch our cs2.exe when it appears
+                late = time.time() + 10.0
+                while time.time() < late and not jobproc.claim_cs2(job_id, before, cfg_name):
+                    time.sleep(1.0)
+            jobproc.kill_owned_cs2(job_id)
+            _fail_job(job_id, e, out_path)
         finally:
-            _cancel_flags.discard(job_id)
+            # Raw frames can take tens of GB, so they never outlive the job
+            for _ in range(5):
+                shutil.rmtree(capture_dir, ignore_errors=True)
+                if not capture_dir.exists():
+                    break
+                time.sleep(1.0)
+            if cfg_file:
+                try:
+                    cfg_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            jobproc.finish(job_id)
 
     threading.Thread(target=worker, daemon=True).start()
     return dict(job_record)
@@ -1412,16 +1284,17 @@ def start_hlae_auto_render_job(payload: dict[str, Any]) -> dict[str, Any]:
 
 def start_montage_upgrade_job(payload: dict[str, Any]) -> dict[str, Any]:
     """Apply smooth 600–900 FPS motion blur + punch-zoom + shake + flash + bloom + kill boom SFX to an existing MP4 clip."""
-    from .montage_fx import assemble_montage_with_transitions
+    from .montage_fx import assemble_montage_with_transitions, probe_fps
 
     source_filename = str(payload.get("source_filename", "")).strip()
-    src_path = (RENDERS_DIR / Path(source_filename).name).resolve()
-    if not source_filename or not src_path.is_file():
+    src_path = find_output_file(source_filename)
+    if not src_path:
         raise FileNotFoundError("İşlenecek MP4 bulunamadı.")
+    source_fps = probe_fps(src_path)
 
     job_id = uuid.uuid4().hex[:10]
     out_filename = f"MONTAGE_{Path(source_filename).stem[:28]}_{job_id}.mp4"
-    out_path = RENDERS_DIR / out_filename
+    out_path = get_output_dir() / out_filename
 
     job_record = {
         "id": job_id,
@@ -1430,7 +1303,7 @@ def start_montage_upgrade_job(payload: dict[str, Any]) -> dict[str, Any]:
         "clip_title": f"Montaj FX · {src_path.name[:24]}",
         "badge": "MONTAGE FX",
         "virtual_fps": int(payload.get("virtual_fps", 600)),
-        "output_fps": 60,
+        "output_fps": round(source_fps),
         "shutter_angle": int(payload.get("shutter_angle", 360)),
         "aspect": "Orijinal",
         "color_grade": "Montage",
@@ -1457,6 +1330,10 @@ def start_montage_upgrade_job(payload: dict[str, Any]) -> dict[str, Any]:
             enc_args = _select_encoder(str(payload.get("encoder", "auto")))
             kts = payload.get("kill_times_sec") or []
             music_path = resolve_music_path(payload.get("music_id"))
+            analysis = None
+            if music_path and music_path.is_file() and bool(payload.get("align_to_drop", True)):
+                analysis = analyze_audio_file(music_path, bins=100)
+            info: dict[str, Any] = {}
             assemble_montage_with_transitions(
                 seg_paths=[src_path],
                 out_path=out_path,
@@ -1474,18 +1351,21 @@ def start_montage_upgrade_job(payload: dict[str, Any]) -> dict[str, Any]:
                 music_volume=float(payload.get("music_volume", 0.85)),
                 game_volume=float(payload.get("game_volume", 0.72)),
                 work_dir=wdir,
+                output_fps=source_fps,
+                music_analysis=analysis,
+                job_id=job_id,
+                info=info,
             )
+            if info.get("alignment"):
+                _append_log(job_id, f"[Müzik Hizalama] {describe_alignment(info['alignment'])}")
             size_mb = round(out_path.stat().st_size / (1024 * 1024), 2)
             _append_log(job_id, f"[Tamamlandı] {out_filename} ({size_mb} MB)")
             _update_job(job_id, status="done", progress=100, stage=f"Tamamlandı ({size_mb} MB)", size_mb=size_mb, output_path=str(out_path))
         except Exception as e:
-            _append_log(job_id, f"[HATA] {e}")
-            _update_job(job_id, status="failed", progress=100, stage="Hata oluştu", error=str(e))
+            _fail_job(job_id, e, out_path)
         finally:
-            try:
-                shutil.rmtree(wdir, ignore_errors=True)
-            except Exception:
-                pass
+            shutil.rmtree(wdir, ignore_errors=True)
+            jobproc.finish(job_id)
 
     threading.Thread(target=worker, daemon=True).start()
     return dict(job_record)
@@ -1493,9 +1373,12 @@ def start_montage_upgrade_job(payload: dict[str, Any]) -> dict[str, Any]:
 
 def list_rendered_files() -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
-    for p in sorted(RENDERS_DIR.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+    seen: set[str] = set()
+    found = [p for folder in output_dirs() if folder.is_dir() for p in folder.iterdir()]
+    for p in sorted(found, key=lambda x: x.stat().st_mtime, reverse=True):
         ext = p.suffix.lower()
-        if p.is_file() and ext in (".mp4", ".zip", ".blend", ".txt"):
+        if p.is_file() and ext in (".mp4", ".zip", ".blend", ".txt") and p.name not in seen and is_own_output(p):
+            seen.add(p.name)
             st = p.stat()
             ftype = "video" if ext == ".mp4" else ("blend" if ext == ".blend" else ("shotsheet" if ext == ".txt" else "hlae_bundle"))
             items.append({

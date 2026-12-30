@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +82,28 @@ def _detect_hlae_path() -> str:
     return ""
 
 
+_encoder_lock = threading.Lock()
+_encoder_works: dict[tuple[str, str], bool] = {}
+
+
+def encoder_works(ffmpeg_bin: str, name: str) -> bool:
+    """True only if this PC can really encode with it. FFmpeg lists NVENC even without an NVIDIA card."""
+    key = (ffmpeg_bin, name)
+    with _encoder_lock:
+        if key not in _encoder_works:
+            try:
+                res = subprocess.run(
+                    [ffmpeg_bin, "-v", "error", "-f", "lavfi", "-i", "color=black:s=320x240:r=30:d=0.2",
+                     "-pix_fmt", "yuv420p", "-c:v", name, "-f", "null", "-"],
+                    capture_output=True, timeout=15, stdin=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+                _encoder_works[key] = res.returncode == 0
+            except Exception:
+                _encoder_works[key] = False
+        return _encoder_works[key]
+
+
 def detect_ffmpeg_info() -> dict[str, Any]:
     ffmpeg_bin = shutil.which("ffmpeg") or ""
     ffprobe_bin = shutil.which("ffprobe") or ""
@@ -103,7 +127,7 @@ def detect_ffmpeg_info() -> dict[str, Any]:
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             for candidate in ("h264_nvenc", "h264_amf", "h264_qsv", "libx264"):
-                if candidate in (enc.stdout or ""):
+                if candidate in (enc.stdout or "") and encoder_works(ffmpeg_bin, candidate):
                     encoders.append(candidate)
         except Exception:
             encoders = ["libx264"]
@@ -168,9 +192,66 @@ def save_settings(updates: dict[str, Any]) -> dict[str, Any]:
     allowed = set(_default_settings().keys())
     for k, v in updates.items():
         if k in allowed:
+            if k == "output_dir":
+                v = str(check_output_dir(v)) if str(v).strip() else str(RENDERS_DIR)
             current[k] = v
     SETTINGS_FILE.write_text(json.dumps(current, indent=2, ensure_ascii=False), encoding="utf-8")
     return current
+
+
+def check_output_dir(raw: str) -> Path:
+    """Create the folder if needed and prove it is writable. Raises ValueError with a readable reason."""
+    folder = Path(os.path.expandvars(str(raw).strip().strip('"'))).expanduser()
+    if not folder.is_absolute():
+        raise ValueError("Çıktı klasörü tam yol olmalı, örneğin D:\\Klipler")
+    probe = folder / ".chronocut_write_test"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+    except OSError as e:
+        raise ValueError(f"Çıktı klasörüne yazılamıyor: {folder} ({e.strerror or e})")
+    return folder.resolve()
+
+
+def get_output_dir() -> Path:
+    """Folder for new clips: the user's setting, or the project's renders folder if that is unusable."""
+    raw = str(load_settings().get("output_dir") or "").strip()
+    if raw:
+        folder = Path(raw)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            return folder
+        except OSError:
+            pass  # e.g. an unplugged drive
+    return RENDERS_DIR
+
+
+def output_dirs() -> list[Path]:
+    """Folders that can hold clips. The default folder stays listed, so older clips never vanish."""
+    dirs = [get_output_dir()]
+    if RENDERS_DIR.resolve() != dirs[0].resolve():
+        dirs.append(RENDERS_DIR)
+    return dirs
+
+
+_OWN_NAME = re.compile(r"(_[0-9a-f]{10}\.(mp4|blend|zip)|^S2FM_ShotSheet_.*\.txt)$", re.IGNORECASE)
+
+
+def is_own_output(path: Path) -> bool:
+    """In a folder the user picked, only files ChronoCut made may be listed, served or deleted."""
+    return path.resolve().parent == RENDERS_DIR.resolve() or bool(_OWN_NAME.search(path.name))
+
+
+def find_output_file(filename: str) -> Path | None:
+    name = Path(str(filename).replace("\\", "/")).name
+    if not name:
+        return None
+    for folder in output_dirs():
+        target = (folder / name).resolve()
+        if target.parent == folder.resolve() and target.is_file() and is_own_output(target):
+            return target
+    return None
 
 
 def get_system_status() -> dict[str, Any]:
@@ -180,6 +261,7 @@ def get_system_status() -> dict[str, Any]:
         "settings": s,
         "cs2_found": bool(s["cs2_exe"] and Path(s["cs2_exe"]).is_file()),
         "replays_found": bool(s["replays_dir"] and Path(s["replays_dir"]).is_dir()),
+        "output_dir": str(get_output_dir()),
         "hlae_found": bool(s["hlae_exe"] and Path(s["hlae_exe"]).is_file()),
         "ffmpeg": ff,
         "platform": os.name,

@@ -247,7 +247,7 @@
               <div class="wf-controls">
                 <label class="toggle-line">
                   <input type="checkbox" id="chkAlignDrop" checked>
-                  <span>Drop anını klibin patlama noktasına otomatik hizala</span>
+                  <span title="Drop hedef kill'den erkense sessizlik bırakılmaz, güçlü bir beat kullanılır. Kill verisi olmayan videolarda klibin %35 noktası hedeflenir.">Müzik drop'unu en iyi klibin ilk kill anına hizala</span>
                 </label>
                 <div class="vol-group">
                   <label for="musicVolumeSlider">Müzik Ses</label>
@@ -331,13 +331,14 @@
               <div class="form-grid-2">
                 <label class="field">
                   <span>Shutter Angle <strong class="mono" id="shutterVal">360°</strong></span>
-                  <input type="range" id="shutterSlider" min="90" max="360" step="15" value="360">
+                  <input type="range" id="shutterSlider" min="90" max="720" step="15" value="360">
+                  <small class="muted" id="blurHint"></small>
                 </label>
                 <label class="field">
                   <span>Çıkış FPS</span>
                   <select id="outputFpsSelect">
                     <option value="60" selected>60 FPS (Ağır Motion Blur · CSChrono Önerilen)</option>
-                    <option value="120">120 FPS (Daha Hafif Blur / Çok Akıcı)</option>
+                    <option value="120">120 FPS (Çok Akıcı · blur süresi korunur)</option>
                   </select>
                 </label>
                 <label class="field">
@@ -351,9 +352,10 @@
                 <label class="field">
                   <span>İnterpolasyon Kalitesi</span>
                   <select id="qualityModeSelect">
-                    <option value="fast_blend" selected>Hızlı Frame Blend (Çok Hızlı · Akıcı)</option>
-                    <option value="optical_flow">Optical Flow MCI (En Yüksek Kalite · Yavaş)</option>
+                    <option value="fast_blend" selected>Hızlı Frame Blend (Gerçek 600–900 FPS · Çok Hızlı)</option>
+                    <option value="optical_flow">Hibrit Optical Flow (240 FPS Akış → Seçili FPS Blur · Paralel)</option>
                   </select>
+                  <small class="muted">Yalnız "Video → Blur" modunda geçerli. Çok yavaştır: 16 iş parçacıklı işlemcide 1080p videonun 1 saniyesi yaklaşık 1,5 dakika sürer.</small>
                 </label>
               </div>
 
@@ -479,13 +481,21 @@
                   Sadece HLAE CFG Paketi (.ZIP) Üret
                 </button>
               </div>
-              <div class="blender-divider">BLENDER 5.3 &amp; S2FM</div>
+              <div class="blender-divider">FİLM GÖRÜNÜMÜ, BLENDER &amp; S2FM</div>
               <div class="summary-actions">
                 <button type="button" class="btn btn-ghost btn-block" id="btnBlender3D">
-                  3D Flick Sahnesi → Blender (.blend + MP4)
+                  3D Oyuncu &amp; Flick Sahnesi → Blender (.blend + MP4)
                 </button>
+                <small class="muted">Harita, CS2 dosyalarından kil model olarak eklenir. Olmazsa tüm oyuncularla soyut sahne üretilir.</small>
+                <label class="field">
+                  <span>Film Görünümü Motoru</span>
+                  <select id="finalizeEngineSelect">
+                    <option value="ffmpeg" selected>Hızlı (FFmpeg Film Görünümü + Bloom · Blender gerekmez)</option>
+                    <option value="blender">Gerçek Blender AgX (Compositor + Fog Glow · Yavaş, 1 sn video ≈ 15–20 sn)</option>
+                  </select>
+                </label>
                 <button type="button" class="btn btn-ghost btn-block" id="btnBlenderFinalize">
-                  Son Klibi AgX + Bloom + Killfeed İşle
+                  Son Klibi Film Görünümü + Bloom ile İşle
                 </button>
                 <button type="button" class="btn btn-ghost btn-block" id="btnApplyMontageFx">
                   Son Klibe Montaj FX (Zoom/Shake/Bloom) Uygula
@@ -576,6 +586,11 @@
             <button type="button" class="btn btn-sm btn-primary" id="btnInstallHlaeModal">Otomatik Kur</button>
           </div>
           <small class="muted">Resmi kaynak: <a href="https://github.com/advancedfx/advancedfx/releases" target="_blank" rel="noopener">github.com/advancedfx/advancedfx/releases</a></small>
+        </label>
+        <label class="field">
+          <span>Çıktı Klasörü (klipler ve geçici ham kareler)</span>
+          <input type="text" id="setOutputDir" class="mono" placeholder="Örn: D:\Klipler">
+          <small class="muted">HLAE kaydında ham kareler geçici olarak onlarca GB tutabilir, boş yeri çok olan bir disk seç. Boş bırakırsan varsayılan klasör kullanılır.</small>
         </label>
         <div class="diag-box" id="diagBox"></div>
       </div>

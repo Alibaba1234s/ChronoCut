@@ -1,6 +1,6 @@
-"""Blender 5.3 Cinematic Pipeline:
-1) AgX + Fog Glow Bloom + Auto CS2 Killfeed Finalize Engine (on real MP4 clips)
-2) Real .dem -> Blender 5.3 3D Camera / Flick / Tracer Scene Exporter (.blend + optional Eevee render)
+"""Blender pipeline:
+1) Film look for finished clips: fast FFmpeg filters, or the real AgX + Fog Glow in Blender's compositor
+2) .dem -> Blender scene: clay map, all players, the real camera and tracers (.blend + Eevee preview)
 """
 from __future__ import annotations
 
@@ -13,18 +13,24 @@ import subprocess
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from demoparser2 import DemoParser
 
-from .config import BASE_DIR, CACHE_DIR, RENDERS_DIR
+from . import jobproc
+from .blender_scripts import AGX_COMPOSITOR, MAP_CLAY, SCENE_3D
+from .config import BASE_DIR, CACHE_DIR, find_output_file, get_output_dir, load_settings
 from .demo_parser import CS2_TICKRATE, resolve_demo_path
+from .jobproc import JobCancelled
 from .killfeed_gen import render_killfeed_strip
-from .renderer import _append_log, _jobs, _jobs_lock, _probe_duration, _save_jobs, _update_job
+from .renderer import _append_log, _fail_job, _jobs, _jobs_lock, _save_jobs, _select_encoder, _update_job
 
 SOURCE_TO_METERS = 0.0254
-EYE_OFFSET_Z = 64.0 * SOURCE_TO_METERS  # ~1.62m standing eye height
+EYE_STANDING, EYE_CROUCHED = 64.0, 46.0  # eye height in Source units
+# AgX darkens and mutes normal video (it is made for scene light), so exposure compensates
+AGX_LOOK = {"exposure": 0.3, "saturation": 1.0, "threshold": 0.8, "look": "AgX - Medium High Contrast"}
 
 
 def find_blender_exe() -> str:
@@ -54,6 +60,14 @@ def _source_angles_to_blender_euler(pitch_deg: float, yaw_deg: float) -> list[fl
     return [round(rx, 5), round(ry, 5), round(rz, 5)]
 
 
+def _num(value: Any) -> float | None:
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(f) else f
+
+
 def extract_camera_trajectory(
     demo_path: Path,
     player_steamid: str,
@@ -61,124 +75,190 @@ def extract_camera_trajectory(
     start_tick: int,
     end_tick: int,
     kills: list[dict[str, Any]],
-    step: int = 1,
 ) -> dict[str, Any]:
-    """Extract real 64-tick player X,Y,Z,pitch,yaw + victim positions for Blender 3D camera."""
-    parser = DemoParser(str(demo_path))
-    ticks = list(range(max(0, int(start_tick)), max(int(start_tick) + 2, int(end_tick) + 1), max(1, step)))
-    df = parser.parse_ticks(["X", "Y", "Z", "pitch", "yaw", "steamid", "name"], ticks=ticks)
-    records = df.to_dict(orient="records") if hasattr(df, "to_dict") else []
+    """Real 64-tick data for the 3D scene: the player's camera plus every other living player."""
+    start, end = max(0, int(start_tick)), max(int(start_tick) + 2, int(end_tick))
+    df = DemoParser(str(demo_path)).parse_ticks(
+        ["X", "Y", "Z", "pitch", "yaw", "is_alive", "duck_amount", "team_num"], ticks=list(range(start, end + 1)),
+    )
+    rows = df.to_dict(orient="records") if hasattr(df, "to_dict") else []
 
-    sid_str = str(player_steamid).strip()
+    sid = str(player_steamid).strip()
     name_low = player_name.strip().lower()
+    tracks: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        x, y, z, yaw = (_num(r.get(k)) for k in ("X", "Y", "Z", "yaw"))
+        if None in (x, y, z, yaw) or r.get("is_alive") is False:
+            continue
+        key = str(r.get("steamid") or r.get("name") or "").strip()
+        tracks.setdefault(key, []).append({
+            "tick": int(r["tick"]),
+            "frame": int(r["tick"]) - start + 1,
+            "x": x * SOURCE_TO_METERS, "y": y * SOURCE_TO_METERS, "z": z * SOURCE_TO_METERS,
+            "pitch": _num(r.get("pitch")) or 0.0, "yaw": yaw,
+            "duck": max(0.0, min(1.0, _num(r.get("duck_amount")) or 0.0)),
+            "team": "T" if _num(r.get("team_num")) == 2 else "CT",
+            "name": str(r.get("name") or ""),
+        })
+    for track in tracks.values():
+        track.sort(key=lambda k: k["tick"])
+        # Turning past 180 degrees must stay one small step, or motion blur smears a full spin
+        for prev, cur in zip(track, track[1:]):
+            while cur["yaw"] - prev["yaw"] > 180.0:
+                cur["yaw"] -= 360.0
+            while cur["yaw"] - prev["yaw"] < -180.0:
+                cur["yaw"] += 360.0
 
-    cam_frames: list[dict[str, Any]] = []
-    for r in records:
-        rsid = str(r.get("steamid", "")).strip()
-        rname = str(r.get("name", "")).strip().lower()
-        if (sid_str and rsid == sid_str) or (not sid_str and name_low and rname == name_low):
-            x = r.get("X")
-            y = r.get("Y")
-            z = r.get("Z")
-            pitch = r.get("pitch")
-            yaw = r.get("yaw")
-            t = int(r.get("tick", 0))
-            if any(v is None or (isinstance(v, float) and math.isnan(v)) for v in (x, y, z, pitch, yaw)):
-                continue
-            bx = round(float(x) * SOURCE_TO_METERS, 4)
-            by = round(float(y) * SOURCE_TO_METERS, 4)
-            bz = round(float(z) * SOURCE_TO_METERS + EYE_OFFSET_Z, 4)
-            cam_frames.append({
-                "tick": t,
-                "frame": max(1, t - int(start_tick) + 1),
-                "loc": [bx, by, bz],
-                "rot": _source_angles_to_blender_euler(float(pitch), float(yaw)),
-                "pitch": round(float(pitch), 2),
-                "yaw": round(float(yaw), 2),
+    pov = sid if sid in tracks else next((k for k, t in tracks.items() if name_low and t[0]["name"].strip().lower() == name_low), "")
+
+    def eye(k: dict[str, Any]) -> float:
+        return k["z"] + (EYE_STANDING - (EYE_STANDING - EYE_CROUCHED) * k["duck"]) * SOURCE_TO_METERS
+
+    frames = [
+        {
+            "frame": k["frame"],
+            "loc": [round(k["x"], 4), round(k["y"], 4), round(eye(k), 4)],
+            "feet": round(k["z"], 4),
+            "rot": _source_angles_to_blender_euler(k["pitch"], k["yaw"]),
+        }
+        for k in tracks.get(pov, [])
+    ]
+
+    in_clip = [k for k in kills if start <= int(k["tick"]) <= end]
+    died = {str(k.get("victim_steamid", "")).strip() for k in in_clip}
+    players = [
+        {
+            "name": track[0]["name"],
+            "team": track[0]["team"],
+            "dies": key in died,
+            "keys": [
+                {"frame": k["frame"], "x": round(k["x"], 4), "y": round(k["y"], 4), "z": round(k["z"], 4),
+                 "yaw": round(math.radians(k["yaw"]), 4), "duck": round(k["duck"], 3)}
+                for k in track
+            ],
+        }
+        for key, track in tracks.items() if key != pov
+    ]
+
+    def at(key: str, tick: int) -> dict[str, Any] | None:
+        """State at that tick, or the last one before it (a victim is no longer alive on the kill tick)."""
+        past = [k for k in tracks.get(key, []) if k["tick"] <= tick]
+        return past[-1] if past else None
+
+    kills_3d = []
+    for k in in_clip:
+        shooter, victim = at(pov, int(k["tick"])), at(str(k.get("victim_steamid", "")).strip(), int(k["tick"]))
+        if shooter and victim:
+            height = eye(victim) + (0.05 if k.get("headshot") else -0.35)
+            kills_3d.append({
+                "frame": int(k["tick"]) - start + 1,
+                "attacker_loc": [round(shooter["x"], 4), round(shooter["y"], 4), round(eye(shooter), 4)],
+                "victim_loc": [round(victim["x"], 4), round(victim["y"], 4), round(height, 4)],
             })
+    return {"frames": frames, "players": players, "kills_3d": kills_3d}
 
-    cam_frames.sort(key=lambda c: c["tick"])
 
-    # Also grab victim coordinates at each kill tick!
-    kill_ticks = sorted({int(k["tick"]) for k in kills if int(start_tick) <= int(k["tick"]) <= int(end_tick)})
-    kill_events_3d: list[dict[str, Any]] = []
-    if kill_ticks:
-        kdf = parser.parse_ticks(["X", "Y", "Z", "steamid", "name"], ticks=kill_ticks)
-        krows = kdf.to_dict(orient="records") if hasattr(kdf, "to_dict") else []
-        by_tick_sid: dict[tuple[int, str], dict[str, Any]] = {}
-        for kr in krows:
-            by_tick_sid[(int(kr.get("tick", 0)), str(kr.get("steamid", "")).strip())] = kr
+def _run_blender(job_id: str, blender_exe: str, work_dir: Path, name: str, script: str, cfg: dict[str, Any],
+                 timeout: float, on_line: Callable[[str], None] | None = None) -> subprocess.CompletedProcess:
+    py = work_dir / f"{name}.py"
+    data = work_dir / f"{name}.json"
+    py.write_text(script, encoding="utf-8")
+    data.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    return jobproc.run(
+        job_id, [blender_exe, "--background", "--factory-startup", "--python-exit-code", "3", "--python", str(py), "--", str(data)],
+        timeout=timeout, on_line=on_line,
+    )
 
-        for k in kills:
-            kt = int(k["tick"])
-            vsid = str(k.get("victim_steamid", "")).strip()
-            vrow = by_tick_sid.get((kt, vsid))
-            arow = by_tick_sid.get((kt, sid_str))
-            if vrow and arow:
-                vx, vy, vz = vrow.get("X"), vrow.get("Y"), vrow.get("Z")
-                ax, ay, az = arow.get("X"), arow.get("Y"), arow.get("Z")
-                if not any(v is None or (isinstance(v, float) and math.isnan(v)) for v in (vx, vy, vz, ax, ay, az)):
-                    kill_events_3d.append({
-                        "tick": kt,
-                        "frame": max(1, kt - int(start_tick) + 1),
-                        "attacker_loc": [round(float(ax) * SOURCE_TO_METERS, 4), round(float(ay) * SOURCE_TO_METERS, 4), round(float(az) * SOURCE_TO_METERS + EYE_OFFSET_Z, 4)],
-                        "victim_loc": [round(float(vx) * SOURCE_TO_METERS, 4), round(float(vy) * SOURCE_TO_METERS, 4), round(float(vz) * SOURCE_TO_METERS + EYE_OFFSET_Z * 0.78, 4)],
-                        "victim_name": k.get("victim_name", "Enemy"),
-                        "weapon": k.get("weapon", "RIFLE"),
-                        "headshot": bool(k.get("headshot")),
-                    })
 
-    return {
-        "frames": cam_frames,
-        "kills_3d": kill_events_3d,
-        "start_tick": int(start_tick),
-        "end_tick": int(end_tick),
-        "tickrate": CS2_TICKRATE,
-    }
+def prepare_map_clay(job_id: str, blender_exe: str, demo_path: Path, work_dir: Path) -> tuple[Path | None, str]:
+    """Clay model of the demo's map from the user's own CS2 files, made once per map version.
+
+    Runs in its own Blender process: if SourceIO, CS2 or the map is missing or changed,
+    the 3D scene is still built, just without the map. Returns (blend, reason if missing).
+    """
+    try:
+        map_name = str(DemoParser(str(demo_path)).parse_header().get("map_name") or "")
+    except Exception:
+        map_name = ""
+    if not re.fullmatch(r"[A-Za-z0-9_]+", map_name):
+        return None, "haritanın adı okunamadı"
+    cs2_exe = str(load_settings().get("cs2_exe") or "")
+    if not cs2_exe or not Path(cs2_exe).is_file():
+        return None, "CS2 kurulu değil"
+    vpk = Path(cs2_exe).resolve().parents[2] / "csgo" / "maps" / f"{map_name}.vpk"
+    if not vpk.is_file():
+        return None, f"{map_name} haritası CS2 klasöründe yok"
+    init_py = next((p for p in (BASE_DIR / "tools" / "SourceIO").glob("**/SourceIO/__init__.py")), None)
+    if not init_py:
+        return None, "SourceIO kurulu değil (Araçlar & Kurulum sekmesinden kurabilirsin)"
+
+    st = vpk.stat()
+    cache = CACHE_DIR / "maps"
+    cache.mkdir(parents=True, exist_ok=True)
+    blend = cache / f"{map_name}_{st.st_size:x}_{int(st.st_mtime):x}_clay.blend"
+    if blend.is_file():
+        return blend, ""
+    fresh = work_dir / "map_clay.blend"
+    try:
+        res = _run_blender(job_id, blender_exe, work_dir, "map_clay", MAP_CLAY, {
+            "vpk": str(vpk), "map": map_name, "sourceio_parent": str(init_py.parent.parent),
+            "scale": SOURCE_TO_METERS, "out": str(fresh),
+        }, timeout=180)
+    except JobCancelled:
+        raise
+    except Exception as e:
+        return None, str(e)
+    if res.returncode != 0 or not fresh.is_file():
+        errors = re.findall(r"^\w*(?:Error|Exception|Exit)\b.*$", res.stderr + "\n" + res.stdout, re.MULTILINE)
+        return None, f"SourceIO haritayı okuyamadı ({errors[0][:140] if errors else 'bilinmeyen hata'})"
+    for old in cache.glob(f"{map_name}_*_clay.blend"):
+        old.unlink(missing_ok=True)
+    shutil.move(str(fresh), blend)
+    return blend, ""
 
 
 def start_blender_3d_job(payload: dict[str, Any]) -> dict[str, Any]:
-    """Export selected CS2 clip to a real Blender 5.3 .blend scene (exact flick camera + 360° motion blur + tracers + killfeed)."""
+    """Export one CS2 clip as a Blender scene: map (clay), all players, the real camera and tracers."""
     blender_exe = find_blender_exe()
     if not blender_exe:
-        raise FileNotFoundError("Blender 5.3 bulunamadı. Araçlar & Kurulum sekmesinden kurun.")
+        raise FileNotFoundError("Blender bulunamadı. Araçlar & Kurulum sekmesinden kurun.")
 
-    demo_id = str(payload.get("demo_id", ""))
-    demo_path = resolve_demo_path(demo_id)
+    demo_path = resolve_demo_path(str(payload.get("demo_id", "")))
     player_name = str(payload.get("player_name", "Player"))
     player_steamid = str(payload.get("player_steamid", ""))
     clip = payload.get("clip")
     if not clip:
         raise ValueError("Lütfen 3D aktarım için en az 1 klip seçin.")
     render_preview = bool(payload.get("render_preview", True))
-    shutter = float(payload.get("shutter", 1.0))  # 1.0 = full 360° motion blur in Blender!
+    include_map = bool(payload.get("include_map", True))
+    shutter = float(payload.get("shutter", 1.0))  # 1.0 = 360°
     aspect = str(payload.get("aspect", "16:9"))
-    w_res, h_res = (1440, 1080) if aspect == "4:3" else ((1080, 1920) if aspect == "9:16" else (1280, 720))
+    w_res, h_res = {"4:3": (1440, 1080), "9:16": (1080, 1920), "21:9": (1680, 720)}.get(aspect, (1280, 720))
 
     job_id = uuid.uuid4().hex[:10]
     safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", f"{player_name}_BLENDER3D_R{clip.get('round', 0)}").strip("_")[:48]
-    blend_name = f"{safe_slug}_{job_id}.blend"
-    blend_path = RENDERS_DIR / blend_name
-    mp4_name = f"{safe_slug}_{job_id}.mp4"
-    mp4_path = RENDERS_DIR / mp4_name
+    out_dir = get_output_dir()
+    blend_path = out_dir / f"{safe_slug}_{job_id}.blend"
+    mp4_path = out_dir / f"{safe_slug}_{job_id}.mp4"
+    main_out = mp4_path if render_preview else blend_path
 
     job_record = {
         "id": job_id,
         "mode": "blender_3d",
         "player_name": player_name,
-        "clip_title": f"Blender 3D Flick · {clip.get('title', 'Clip')}",
+        "clip_title": f"Blender 3D Sahne · {clip.get('title', 'Clip')}",
         "badge": "BLENDER 3D",
-        "virtual_fps": 60,
-        "output_fps": 60,
+        "virtual_fps": 64,
+        "output_fps": 64,
         "shutter_angle": int(round(shutter * 360)),
         "aspect": aspect,
         "color_grade": "AgX",
         "status": "queued",
         "progress": 0,
-        "stage": "Demo flick verisi çıkarılıyor...",
-        "output_filename": mp4_name if render_preview else blend_name,
-        "output_url": f"/api/renders/file/{mp4_name}" if render_preview else f"/api/renders/download/{blend_name}",
-        "download_url": f"/api/renders/download/{mp4_name}" if render_preview else f"/api/renders/download/{blend_name}",
+        "stage": "Demo verisi çıkarılıyor...",
+        "output_filename": main_out.name,
+        "output_url": f"/api/renders/{'file' if render_preview else 'download'}/{main_out.name}",
+        "download_url": f"/api/renders/download/{main_out.name}",
         "blend_path": str(blend_path),
         "created_at": time.time(),
         "updated_at": time.time(),
@@ -193,275 +273,183 @@ def start_blender_3d_job(payload: dict[str, Any]) -> dict[str, Any]:
         work_dir = CACHE_DIR / f"b3d_{job_id}"
         work_dir.mkdir(parents=True, exist_ok=True)
         try:
-            _update_job(job_id, status="running", progress=12, stage="64-tick kamera/flick açıları çıkarılıyor...")
-            st_tick = int(clip["start_tick"])
-            en_tick = int(clip["end_tick"])
+            _update_job(job_id, status="running", progress=8, stage="Oyuncuların 64-tick hareketleri çıkarılıyor...")
+            st_tick, en_tick = int(clip["start_tick"]), int(clip["end_tick"])
             kills = clip.get("kills") or []
-            traj = extract_camera_trajectory(demo_path, player_steamid, player_name, st_tick, en_tick, kills, step=1)
+            traj = extract_camera_trajectory(demo_path, player_steamid, player_name, st_tick, en_tick, kills)
             if len(traj["frames"]) < 5:
                 raise RuntimeError("Seçilen klip aralığında yeterli kamera koordinatı bulunamadı.")
+            _append_log(job_id, f"[Demo] {len(traj['frames'])} kamera karesi, {len(traj['players'])} oyuncu, {len(traj['kills_3d'])} kill")
 
-            # Render crisp killfeed PNG stages for VSE overlay!
+            map_blend, reason = None, "harita kapalı"
+            if include_map:
+                _update_job(job_id, progress=14, stage="Harita geometrisi hazırlanıyor (haritanın ilk seferinde yaklaşık yarım dakika)...")
+                map_blend, reason = prepare_map_clay(job_id, blender_exe, demo_path, work_dir)
+            scene_kind = "Kil Harita + Oyuncu Figürleri" if map_blend else "Soyut Sahne + Oyuncu Figürleri"
+            _append_log(job_id, f"[Sahne] {scene_kind}" + (f" (harita eklenemedi: {reason})" if reason and include_map else ""))
+            _update_job(job_id, badge="HARİTA + OYUNCULAR" if map_blend else "SOYUT SAHNE", clip_title=f"Blender 3D · {scene_kind}")
+
             kf_stages: list[dict[str, Any]] = []
             accum: list[dict[str, Any]] = []
-            for idx_k, k in enumerate(sorted(kills, key=lambda x: int(x["tick"])), start=1):
+            for i, k in enumerate(sorted(kills, key=lambda x: int(x["tick"])), start=1):
                 accum.append(k)
-                kf_png = work_dir / f"kf_{idx_k}.png"
+                kf_png = work_dir / f"kf_{i}.png"
                 render_killfeed_strip(kf_png, accum, video_w=w_res, video_h=h_res, highlight_player=player_name)
-                f_start = max(1, int(k["tick"]) - st_tick + 1)
-                kf_stages.append({"path": str(kf_png).replace("\\", "/"), "start_frame": f_start})
+                kf_stages.append({"path": str(kf_png), "start_sec": max(0.0, (int(k["tick"]) - st_tick) / CS2_TICKRATE)})
 
-            data_json = work_dir / "traj.json"
-            data_json.write_text(
-                json.dumps({"traj": traj, "kf_stages": kf_stages, "clip": clip}, ensure_ascii=False),
-                encoding="utf-8",
-            )
-            _append_log(job_id, f"[Demo] {len(traj['frames'])} tick kamera karesi, {len(traj['kills_3d'])} kill izi çıkarıldı.")
+            total = max(f["frame"] for f in traj["frames"])
+            _update_job(job_id, progress=24, stage="Blender sahnesi (.blend) kuruluyor...")
 
-            # Blender 5.3 scene generator script
-            py_script = work_dir / "build_scene.py"
-            raw_mp4 = work_dir / "blender_raw.mp4"
-            blend_posix = str(blend_path).replace("\\", "/")
-            data_posix = str(data_json).replace("\\", "/")
-            raw_mp4_posix = str(raw_mp4).replace("\\", "/")
-            do_render_str = "True" if render_preview else "False"
+            def on_line(line: str) -> None:
+                if line.startswith("CC_FRAME "):
+                    n = int(line.split()[1])
+                    _update_job(job_id, progress=min(90, 28 + int(n / total * 62)), stage=f"Blender kareleri üretiyor... {n}/{total}")
 
-            script_src = f"""import bpy
-import json
-import math
-from mathutils import Vector
-
-with open(r"{data_posix}", "r", encoding="utf-8") as f:
-    payload = json.load(f)
-
-traj = payload["traj"]
-frames = traj["frames"]
-kills_3d = traj["kills_3d"]
-kf_stages = payload["kf_stages"]
-
-# Clean default scene
-bpy.ops.wm.read_factory_settings(use_empty=True)
-scene = bpy.context.scene
-scene.render.engine = 'BLENDER_EEVEE'
-scene.render.resolution_x = {w_res}
-scene.render.resolution_y = {h_res}
-scene.render.resolution_percentage = 100
-scene.render.fps = 64
-
-# True Blender Cinema Look: AgX + Medium High Contrast + Native Shutter Motion Blur!
-scene.view_settings.view_transform = 'AgX'
-try:
-    scene.view_settings.look = 'AgX - Medium High Contrast'
-except Exception:
-    pass
-scene.render.use_motion_blur = True
-scene.render.motion_blur_shutter = {shutter:.2f}
-
-total_frames = max(f["frame"] for f in frames)
-scene.frame_start = 1
-scene.frame_end = total_frames
-
-# Dark atmospheric world
-world = bpy.data.worlds.new("ChronoWorld")
-scene.world = world
-world.use_nodes = True
-bg = world.node_tree.nodes.get("Background")
-if bg:
-    bg.inputs[0].default_value = (0.015, 0.022, 0.038, 1.0)
-    bg.inputs[1].default_value = 1.0
-
-# Create floor grid plane beneath lowest camera point
-min_z = min(f["loc"][2] for f in frames) - 1.62
-avg_x = sum(f["loc"][0] for f in frames) / len(frames)
-avg_y = sum(f["loc"][1] for f in frames) / len(frames)
-
-bpy.ops.mesh.primitive_plane_add(size=120.0, location=(avg_x, avg_y, min_z))
-floor = bpy.context.active_object
-floor.name = "Ground_Reference"
-fmat = bpy.data.materials.new("FloorMat")
-fmat.use_nodes = True
-bsdf = fmat.node_tree.nodes.get("Principled BSDF")
-if bsdf:
-    bsdf.inputs["Base Color"].default_value = (0.04, 0.05, 0.075, 1.0)
-    bsdf.inputs["Roughness"].default_value = 0.45
-floor.data.materials.append(fmat)
-
-# Rim sun light
-ldata = bpy.data.lights.new("KeySun", type='SUN')
-ldata.energy = 2.5
-ldata.color = (1.0, 0.88, 0.72)
-lobj = bpy.data.objects.new("KeySun", ldata)
-scene.collection.objects.link(lobj)
-lobj.rotation_euler = (math.radians(52), 0.0, math.radians(38))
-
-# Camera matching CS2 90° FOV
-cam_data = bpy.data.cameras.new("CS2_POV_Camera")
-cam_data.lens_unit = 'FOV'
-cam_data.angle = math.radians(90.0)
-cam_data.clip_start = 0.05
-cam_data.clip_end = 500.0
-cam_obj = bpy.data.objects.new("CS2_POV_Camera", cam_data)
-scene.collection.objects.link(cam_obj)
-scene.camera = cam_obj
-
-for f in frames:
-    fr = int(f["frame"])
-    cam_obj.location = f["loc"]
-    cam_obj.rotation_euler = f["rot"]
-    cam_obj.keyframe_insert(data_path="location", frame=fr)
-    cam_obj.keyframe_insert(data_path="rotation_euler", frame=fr)
-
-# 3D Victim Markers & Glowing Bullet Tracer Beams on exact kill frames!
-for i, k in enumerate(kills_3d, start=1):
-    vloc = Vector(k["victim_loc"])
-    aloc = Vector(k["attacker_loc"])
-    # Victim marker cylinder
-    bpy.ops.mesh.primitive_cylinder_add(radius=0.28, depth=1.75, location=(vloc.x, vloc.y, vloc.z - 0.35))
-    vm = bpy.context.active_object
-    vm.name = f"Victim_{{i}}_{{k['victim_name'][:14]}}"
-    vmat = bpy.data.materials.new(f"VictimMat_{{i}}")
-    vmat.use_nodes = True
-    vbsdf = vmat.node_tree.nodes.get("Principled BSDF")
-    if vbsdf:
-        col = (1.0, 0.16, 0.18, 1.0) if k["headshot"] else (1.0, 0.55, 0.12, 1.0)
-        vbsdf.inputs["Base Color"].default_value = col
-        vbsdf.inputs["Emission Color"].default_value = col
-        vbsdf.inputs["Emission Strength"].default_value = 4.0
-    vm.data.materials.append(vmat)
-
-    # Tracer beam curve
-    cdata = bpy.data.curves.new(f"Tracer_{{i}}", type='CURVE')
-    cdata.dimensions = '3D'
-    cdata.bevel_depth = 0.025
-    spl = cdata.splines.new('POLY')
-    spl.points.add(1)
-    spl.points[0].co = (aloc.x, aloc.y, aloc.z, 1.0)
-    spl.points[1].co = (vloc.x, vloc.y, vloc.z, 1.0)
-    tobj = bpy.data.objects.new(f"Tracer_{{i}}", cdata)
-    tmat = bpy.data.materials.new(f"TracerMat_{{i}}")
-    tmat.use_nodes = True
-    tbsdf = tmat.node_tree.nodes.get("Principled BSDF")
-    if tbsdf:
-        tbsdf.inputs["Emission Color"].default_value = (0.14, 0.85, 1.0, 1.0)
-        tbsdf.inputs["Emission Strength"].default_value = 14.0
-    tobj.data.materials.append(tmat)
-    scene.collection.objects.link(tobj)
-
-    # Flash tracer visibility right around kill frame
-    kf = int(k["frame"])
-    for fr, hide in [(max(1, kf - 1), True), (kf, False), (min(total_frames, kf + 16), True)]:
-        tobj.hide_render = hide
-        tobj.hide_viewport = hide
-        tobj.keyframe_insert(data_path="hide_render", frame=fr)
-        tobj.keyframe_insert(data_path="hide_viewport", frame=fr)
-
-# Save real .blend file so user can also drop in Source2Viewer/SourceIO map!
-bpy.ops.wm.save_as_mainfile(filepath=r"{blend_posix}")
-print("SAVED_BLEND:", r"{blend_posix}")
-
-# Optional quick Eevee motion-blur preview render (PNG sequence -> FFmpeg)
-if {do_render_str}:
-    import os
-    out_dir = r"{str(work_dir / 'frames').replace(chr(92), '/')}"
-    os.makedirs(out_dir, exist_ok=True)
-    scene.render.image_settings.file_format = 'PNG'
-    scene.render.filepath = out_dir + "/f_"
-    bpy.ops.render.render(animation=True)
-"""
-            py_script.write_text(script_src, encoding="utf-8")
-            _update_job(job_id, progress=32, stage="Blender 5.3 sahne dosyası (.blend) ve motion-blur kareleri üretiliyor...")
-
-            res = subprocess.run(
-                [blender_exe, "--background", "--python", str(py_script)],
-                capture_output=True, text=True, timeout=600,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-            if not blend_path.is_file():
-                raise RuntimeError(f"Blender .blend dosyası oluşturamadı: {(res.stderr or res.stdout)[-400:]}")
+            frames_dir = work_dir / "frames"
+            res = _run_blender(job_id, blender_exe, work_dir, "scene", SCENE_3D, {
+                "frames": traj["frames"], "players": traj["players"], "kills": traj["kills_3d"],
+                "map_blend": str(map_blend) if map_blend else "", "width": w_res, "height": h_res, "shutter": shutter,
+                "blend": str(blend_path), "render": render_preview, "frames_dir": str(frames_dir).replace("\\", "/"),
+            }, timeout=4 * 3600, on_line=on_line)
+            if res.returncode != 0 or not blend_path.is_file():
+                raise RuntimeError(f"Blender sahneyi oluşturamadı: {(res.stderr or res.stdout)[-400:]}")
 
             if render_preview:
-                _update_job(job_id, progress=80, stage="FFmpeg kareleri ve otomatik CS2 Killfeed birleştiriliyor...")
+                _update_job(job_id, progress=92, stage="Kareler ve killfeed birleştiriliyor...")
                 ffmpeg_bin = shutil.which("ffmpeg")
                 if not ffmpeg_bin:
                     raise RuntimeError("FFmpeg bulunamadı.")
-                frames_dir = work_dir / "frames"
                 inputs = ["-framerate", "64", "-i", str(frames_dir / "f_%04d.png")]
-                # Overlay progressive killfeed PNG stages!
-                fc_parts: list[str] = []
-                last_v = "[0:v]"
-                for i_s, st in enumerate(kf_stages, start=1):
-                    inputs += ["-i", st["path"]]
-                    s_sec = max(0.0, (st["start_frame"] - 1) / 64.0)
-                    if i_s < len(kf_stages):
-                        e_sec = max(s_sec + 0.5, (kf_stages[i_s]["start_frame"] - 1) / 64.0)
-                    else:
-                        e_sec = 999.0
-                    out_v = f"[v{i_s}]"
-                    fc_parts.append(f"{last_v}[{i_s}:v]overlay=0:0:enable='between(t,{s_sec:.2f},{e_sec:.2f})'{out_v}")
-                    last_v = out_v
+                fc, last_v = _killfeed_overlay("[0:v]", 1, kf_stages, inputs)
+                cmd = [ffmpeg_bin, "-y", "-v", "error", *inputs]
+                if fc:
+                    cmd += ["-filter_complex", fc, "-map", last_v]
+                cmd += [*_select_encoder("auto"), "-movflags", "+faststart", str(mp4_path)]
+                jobproc.run(job_id, cmd, check=True)
 
-                cmd = [ffmpeg_bin, "-y", *inputs]
-                if fc_parts:
-                    cmd += ["-filter_complex", ";".join(fc_parts), "-map", last_v]
-                cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(mp4_path)]
-                subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=180,
-                               creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-                size_mb = round(mp4_path.stat().st_size / (1024 * 1024), 2)
-                _append_log(job_id, f"[Tamamlandı] {mp4_name} ({size_mb} MB) + {blend_name}")
-                _update_job(job_id, status="done", progress=100, stage=f"Tamamlandı ({size_mb} MB + .blend)", size_mb=size_mb, output_path=str(mp4_path))
-            else:
-                size_mb = round(blend_path.stat().st_size / (1024 * 1024), 2)
-                _update_job(job_id, status="done", progress=100, stage=f".blend hazır ({size_mb} MB)", size_mb=size_mb, output_path=str(blend_path))
+            size_mb = round(main_out.stat().st_size / (1024 * 1024), 2)
+            _append_log(job_id, f"[Tamamlandı] {main_out.name} ({size_mb} MB)" + (f" + {blend_path.name}" if render_preview else ""))
+            _update_job(job_id, status="done", progress=100, stage=f"Tamamlandı · {scene_kind} ({size_mb} MB)", size_mb=size_mb, output_path=str(main_out))
         except Exception as e:
-            _append_log(job_id, f"[HATA] {e}")
-            _update_job(job_id, status="failed", progress=100, stage="Hata oluştu", error=str(e))
+            _fail_job(job_id, e, mp4_path)
+            if jobproc.is_cancelled(job_id):
+                blend_path.unlink(missing_ok=True)
         finally:
-            try:
-                shutil.rmtree(work_dir, ignore_errors=True)
-            except Exception:
-                pass
+            shutil.rmtree(work_dir, ignore_errors=True)
+            jobproc.finish(job_id)
 
     threading.Thread(target=worker, daemon=True).start()
     return dict(job_record)
 
 
+def _killfeed_overlay(last_v: str, first_input: int, stages: list[dict[str, Any]], inputs: list[str]) -> tuple[str, str]:
+    """Overlay chain that swaps the killfeed picture at every kill. Appends the pictures to `inputs`."""
+    parts: list[str] = []
+    for i, st in enumerate(stages):
+        inputs += ["-i", st["path"]]
+        end = stages[i + 1]["start_sec"] if i + 1 < len(stages) else 1e6
+        out_v = f"[kf{i}]"
+        parts.append(f"{last_v}[{first_input + i}:v]overlay=0:0:enable='gte(t,{st['start_sec']:.3f})*lt(t,{end:.3f})'{out_v}")
+        last_v = out_v
+    return ";".join(parts), last_v
+
+
+def _agx_through_blender(job_id: str, blender_exe: str, ffmpeg_bin: str, src: Path, bloom: float, work_dir: Path) -> Path:
+    """Every frame goes through Blender's compositor: Fog Glow, then the AgX view transform."""
+    from .montage_fx import probe_fps
+
+    fps = probe_fps(src)
+    # Blender counts frames, so give it a constant frame rate that it can seek exactly
+    even = work_dir / "even.mp4"
+    whole = max(1, round(fps))
+    ntsc = abs(fps - whole / 1.001) < 0.01
+    rate = f"{whole}000/1001" if ntsc else str(whole)
+    jobproc.run(job_id, [ffmpeg_bin, "-y", "-v", "error", "-i", str(src), "-an", "-vf", f"fps={rate}",
+                         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "8", "-g", "12", "-bf", "0", "-pix_fmt", "yuv420p", str(even)], check=True)
+    pr = jobproc.run(job_id, [shutil.which("ffprobe") or "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
+                              "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(even)], check=True)
+    total = int(re.sub(r"\D", "", pr.stdout) or 0)
+    if total < 1:
+        raise RuntimeError("Videonun kareleri sayılamadı.")
+
+    # Two Blender processes share the clip; each writes its own part
+    parts_n = 2 if total >= 240 else 1
+    size = math.ceil(total / parts_n)
+    spans = [(i * size + 1, min(total, (i + 1) * size)) for i in range(parts_n)]
+    done = [0] * parts_n
+
+    def render(i: int) -> Path:
+        out = work_dir / f"agx_{i}.mp4"
+
+        def on_line(line: str) -> None:
+            if line.startswith("CC_FRAME "):
+                done[i] = int(line.split()[1])
+                n = sum(done)
+                _update_job(job_id, progress=min(86, 14 + int(n / total * 72)), stage=f"Blender AgX işliyor... {n}/{total} kare")
+
+        res = _run_blender(job_id, blender_exe, work_dir, f"agx_{i}", AGX_COMPOSITOR, {
+            "src": str(even), "out": str(out), "fps": whole, "fps_base": 1.001 if ntsc else 1.0,
+            "first": spans[i][0], "last": spans[i][1], "bloom": bloom, **AGX_LOOK,
+        }, timeout=6 * 3600, on_line=on_line)
+        if res.returncode != 0 or not out.is_file():
+            raise RuntimeError(f"Blender compositor hatası: {(res.stderr or res.stdout)[-400:]}")
+        return out
+
+    with ThreadPoolExecutor(max_workers=parts_n) as pool:
+        files = list(pool.map(render, range(parts_n)))
+    if parts_n == 1:
+        return files[0]
+    listing = work_dir / "agx.txt"
+    listing.write_text("\n".join(f"file '{f.name}'" for f in files), encoding="utf-8")
+    joined = work_dir / "agx.mp4"
+    jobproc.run(job_id, [ffmpeg_bin, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(listing), "-c", "copy", str(joined)], check=True)
+    return joined
+
+
 def start_blender_finalize_job(payload: dict[str, Any]) -> dict[str, Any]:
-    """Run Blender 5.3 AgX + Fog Glow Glare + Chroma Bloom + Auto CS2 Killfeed over ANY real CS2 MP4 clip!"""
-    blender_exe = find_blender_exe()
-    if not blender_exe:
-        raise FileNotFoundError("Blender 5.3 bulunamadı. Araçlar & Kurulum sekmesinden kurun.")
+    """Film look + bloom + killfeed for a finished clip.
+
+    engine "ffmpeg" (default): fast FFmpeg filters, Blender is not needed.
+    engine "blender": the real AgX view transform and Fog Glow, computed by Blender's compositor.
+    """
+    use_blender = str(payload.get("engine", "ffmpeg")) == "blender"
+    blender_exe = find_blender_exe() if use_blender else ""
+    if use_blender and not blender_exe:
+        raise FileNotFoundError("Gerçek AgX için Blender gerekli. Araçlar & Kurulum sekmesinden kur ya da Hızlı seçeneğini kullan.")
 
     source_filename = str(payload.get("source_filename", "")).strip()
-    src_path = (RENDERS_DIR / Path(source_filename).name).resolve()
-    if not source_filename or not src_path.is_file():
+    src_path = find_output_file(source_filename)
+    if not src_path:
         raise FileNotFoundError("İşlenecek MP4 klibi bulunamadı. Önce Kuyruk & Çıktı'da gerçek bir klip seçin.")
+
+    from .montage_fx import _probe_video_info, probe_fps
 
     player_name = str(payload.get("player_name", "Player"))
     kills = payload.get("kills") or []
     clip_start_tick = int(payload.get("clip_start_tick", 0))
-    bloom_mix = float(payload.get("bloom_mix", 0.35))
-    shutter_angle = int(payload.get("shutter_angle", 360))
-    virtual_fps = int(payload.get("virtual_fps", 600))
+    bloom_mix = max(0.05, min(0.65, float(payload.get("bloom_mix", 0.35))))
     add_killfeed = bool(payload.get("add_killfeed", True))
+    source_fps = round(probe_fps(src_path))
 
     job_id = uuid.uuid4().hex[:10]
-    out_filename = f"BLENDER_AgX_{Path(source_filename).stem[:28]}_{job_id}.mp4"
-    out_path = RENDERS_DIR / out_filename
+    out_filename = f"{'BLENDER_AgX' if use_blender else 'FILM'}_{Path(source_filename).stem[:28]}_{job_id}.mp4"
+    out_path = get_output_dir() / out_filename
+    label = "Blender AgX + Fog Glow" if use_blender else "Film Görünümü + Bloom"
 
     job_record = {
         "id": job_id,
         "mode": "blender_finalize",
         "player_name": player_name,
-        "clip_title": f"Blender 5.3 AgX + Bloom · {src_path.name[:24]}",
-        "badge": "AgX FİLM",
-        "virtual_fps": virtual_fps,
-        "output_fps": 60,
-        "shutter_angle": shutter_angle,
+        "clip_title": f"{label} · {src_path.name[:24]}",
+        "badge": "AgX FİLM" if use_blender else "FİLM",
+        "virtual_fps": source_fps,
+        "output_fps": source_fps,
+        "shutter_angle": int(payload.get("shutter_angle", 360)),
         "aspect": "Orijinal",
-        "color_grade": "Blender AgX",
+        "color_grade": "Blender AgX" if use_blender else "Film (FFmpeg)",
         "status": "queued",
         "progress": 0,
-        "stage": "Blender AgX sinematik işleme hazırlanıyor...",
+        "stage": f"{label} hazırlanıyor...",
         "output_filename": out_filename,
         "output_url": f"/api/renders/file/{out_filename}",
         "download_url": f"/api/renders/download/{out_filename}",
@@ -478,100 +466,58 @@ def start_blender_finalize_job(payload: dict[str, Any]) -> dict[str, Any]:
         work_dir = CACHE_DIR / f"bfin_{job_id}"
         work_dir.mkdir(parents=True, exist_ok=True)
         try:
-            _update_job(job_id, status="running", progress=12, stage="Video çözünürlüğü okunuyor & Killfeed hazırlanıyor...")
-            ffprobe = shutil.which("ffprobe")
-            w, h = 1920, 1080
-            if ffprobe:
-                pr = subprocess.run(
-                    [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", str(src_path)],
-                    capture_output=True, text=True, timeout=10,
-                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                )
-                parts = (pr.stdout or "").strip().split(",")
-                if len(parts) == 2:
-                    w, h = int(parts[0]), int(parts[1])
-
+            _update_job(job_id, status="running", progress=8, stage="Video okunuyor & killfeed hazırlanıyor...")
+            duration, w, h, _ = _probe_video_info(src_path)
             ffmpeg_bin = shutil.which("ffmpeg")
             if not ffmpeg_bin:
                 raise RuntimeError("FFmpeg bulunamadı.")
 
-            # Progressive HD killfeed overlay PNGs (optional)
             kf_stages: list[dict[str, Any]] = []
             if add_killfeed and kills:
                 accum: list[dict[str, Any]] = []
-                for idx_k, k in enumerate(sorted(kills, key=lambda x: int(x.get("tick", 0))), start=1):
+                for i, k in enumerate(sorted(kills, key=lambda x: int(x.get("tick", 0))), start=1):
                     accum.append(k)
-                    kf_png = work_dir / f"kf_{idx_k}.png"
+                    kf_png = work_dir / f"kf_{i}.png"
                     render_killfeed_strip(kf_png, accum, video_w=w, video_h=h, highlight_player=player_name)
-                    rel_sec = max(0.2, (int(k.get("tick", clip_start_tick)) - clip_start_tick) / CS2_TICKRATE) if clip_start_tick else idx_k * 1.4
+                    rel_sec = max(0.2, (int(k.get("tick", clip_start_tick)) - clip_start_tick) / CS2_TICKRATE) if clip_start_tick else i * 1.4
                     kf_stages.append({"path": str(kf_png), "start_sec": rel_sec})
 
-            # Apply Blender-style AgX filmic curve + Fog Glow bloom (gblur screen blend) + subtle chromatic aberration + shutter motion blur!
-            _update_job(job_id, progress=36, stage="AgX Filmic + Fog Glow Bloom + Killfeed uygulanıyor...")
-            blend_frames = max(2, min(15, int(round((virtual_fps / 60.0) * (shutter_angle / 360.0)))))
-            interp_fps = min(300, max(120, 60 * blend_frames))
-            weights = " ".join(["1.0"] * blend_frames)
+            # The clip already has its motion blur, so neither engine adds it a second time.
+            if use_blender:
+                _update_job(job_id, progress=12, stage="Blender açılıyor (gerçek AgX + Fog Glow)...")
+                picture = _agx_through_blender(job_id, blender_exe, ffmpeg_bin, src_path, bloom_mix, work_dir)
+                _append_log(job_id, "[Blender] Tüm kareler compositor'dan geçti: Fog Glow + AgX")
+                inputs = ["-i", str(picture), "-i", str(src_path)]
+                look, first_png, audio = "[0:v]null[vfin]", 2, "1:a?"
+            else:
+                inputs = ["-i", str(src_path)]
+                look = (
+                    "[0:v]eq=contrast=1.14:saturation=1.20:gamma=1.04:brightness=-0.01,"
+                    "colorbalance=rs=-0.03:gs=-0.01:bs=0.05:rh=0.06:gh=0.02:bh=-0.02,"
+                    "rgbashift=rh=1:bh=-1:edge=smear,split=2[sharp][glow_src];"
+                    "[glow_src]curves=m='0/0 0.55/0 1/1',gblur=sigma=24[glow];"
+                    f"[sharp][glow]blend=all_mode=screen:all_opacity={bloom_mix:.2f},"
+                    "unsharp=5:5:0.55:5:5:0.0,vignette=angle=PI/5[vfin]"
+                )
+                first_png, audio = 1, "0:a?"
 
-            # High-speed GPU-ready filmic compositor equivalent + Blender AgX verification stamp!
-            # Real Fog Glow bloom via split -> luma isolate -> gblur -> blend=screen!
-            base_chain = (
-                f"[0:v]framerate=fps={interp_fps}:interp_start=0:interp_end=255:scene=8.2,"
-                f"tmix=frames={blend_frames}:weights='{weights}',fps=60,"
-                f"eq=contrast=1.14:saturation=1.20:gamma=1.04:brightness=-0.01,"
-                f"colorbalance=rs=-0.03:gs=-0.01:bs=0.05:rh=0.06:gh=0.02:bh=-0.02,"
-                f"rgbashift=rh=1:bh=-1:edge=smear,"
-                f"split=2[sharp][glow_src];"
-                f"[glow_src]curves=m='0/0 0.55/0 1/1',gblur=sigma=24[glow];"
-                f"[sharp][glow]blend=all_mode=screen:all_opacity={max(0.05, min(0.65, bloom_mix)):.2f},"
-                f"unsharp=5:5:0.55:5:5:0.0,vignette=angle=PI/5"
-            )
-
-            inputs = ["-i", str(src_path)]
-            fc = base_chain
-            last_v = "[vfin]"
-            fc += "[vfin]"
-            for i_s, st in enumerate(kf_stages, start=1):
-                inputs += ["-i", st["path"]]
-                s_sec = st["start_sec"]
-                e_sec = kf_stages[i_s]["start_sec"] if i_s < len(kf_stages) else 999.0
-                out_v = f"[vk{i_s}]"
-                fc += f";{last_v}[{i_s}:v]overlay=0:0:enable='between(t,{s_sec:.2f},{e_sec:.2f})'{out_v}"
-                last_v = out_v
-
-            cmd = [
-                ffmpeg_bin, "-y", *inputs,
-                "-filter_complex", fc,
-                "-map", last_v,
-                "-map", "0:a?",
-                "-c:v", "h264_nvenc" if shutil.which("ffmpeg") else "libx264",
-                "-preset", "p5", "-rc", "vbr", "-cq", "20", "-b:v", "22M", "-maxrate", "32M",
-                "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart",
-                str(out_path),
-            ]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
-                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-            if res.returncode != 0:
-                # Fallback to libx264 cleanly
-                cmd[cmd.index("h264_nvenc")] = "libx264"
-                cmd = [x for x in cmd if x not in ("-rc", "vbr", "-cq", "20", "-b:v", "22M", "-maxrate", "32M")]
-                p_idx = cmd.index("-preset")
-                cmd[p_idx + 1] = "medium"
-                cmd.insert(p_idx + 2, "-crf")
-                cmd.insert(p_idx + 3, "18")
-                subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=300,
-                               creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            _update_job(job_id, progress=88 if use_blender else 30, stage="Görüntü, killfeed ve orijinal ses birleştiriliyor...")
+            overlay, last_v = _killfeed_overlay("[vfin]", first_png, kf_stages, inputs)
+            jobproc.run(job_id, [
+                ffmpeg_bin, "-y", "-v", "error", *inputs,
+                "-filter_complex", ";".join(x for x in (look, overlay) if x),
+                "-map", last_v, "-map", audio, *_select_encoder(str(payload.get("encoder", "auto"))),
+                "-c:a", "copy", "-t", f"{duration:.3f}", "-movflags", "+faststart", str(out_path),
+            ], check=True)
 
             size_mb = round(out_path.stat().st_size / (1024 * 1024), 2)
             _append_log(job_id, f"[Tamamlandı] {out_filename} ({size_mb} MB, Killfeed={len(kf_stages)})")
             _update_job(job_id, status="done", progress=100, stage=f"Tamamlandı ({size_mb} MB)", size_mb=size_mb, output_path=str(out_path))
         except Exception as e:
-            _append_log(job_id, f"[HATA] {e}")
-            _update_job(job_id, status="failed", progress=100, stage="Hata oluştu", error=str(e))
+            _fail_job(job_id, e, out_path)
         finally:
-            try:
-                shutil.rmtree(work_dir, ignore_errors=True)
-            except Exception:
-                pass
+            shutil.rmtree(work_dir, ignore_errors=True)
+            jobproc.finish(job_id)
 
     threading.Thread(target=worker, daemon=True).start()
     return dict(job_record)
@@ -581,8 +527,8 @@ def open_blend_in_blender(blend_filename: str) -> dict[str, Any]:
     blender_exe = find_blender_exe()
     if not blender_exe:
         raise FileNotFoundError("Blender kurulu değil.")
-    target = (RENDERS_DIR / Path(blend_filename).name).resolve()
-    if not target.is_file():
+    target = find_output_file(blend_filename)
+    if not target or target.suffix.lower() != ".blend":
         raise FileNotFoundError(f"Dosya bulunamadı: {blend_filename}")
     subprocess.Popen([blender_exe, str(target)])
     return {"opened": target.name}

@@ -21,6 +21,8 @@ from .config import (
     CUSTOM_MUSIC_DIR,
     RENDERS_DIR,
     UPLOADS_DIR,
+    find_output_file,
+    get_output_dir,
     get_system_status,
     load_settings,
     save_settings,
@@ -104,7 +106,10 @@ class SettingsUpdate(BaseModel):
 @app.post("/api/settings")
 def api_save_settings(body: SettingsUpdate) -> dict[str, Any]:
     updates = {k: v for k, v in body.model_dump().items() if v is not None}
-    save_settings(updates)
+    try:
+        save_settings(updates)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     return get_system_status()
 
 
@@ -124,12 +129,12 @@ def api_clear_cache() -> dict[str, Any]:
 def api_open_folder(payload: dict[str, Any]) -> dict[str, Any]:
     target = str(payload.get("target", "renders"))
     folder_map = {
-        "renders": RENDERS_DIR,
+        "renders": get_output_dir(),
         "custom_music": CUSTOM_MUSIC_DIR,
         "uploads": UPLOADS_DIR,
         "replays": Path(load_settings().get("replays_dir") or RENDERS_DIR),
     }
-    folder = folder_map.get(target, RENDERS_DIR)
+    folder = folder_map.get(target, get_output_dir())
     folder.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
         try:
@@ -406,14 +411,13 @@ def api_get_job(job_id: str) -> dict[str, Any]:
 
 @app.post("/api/jobs/{job_id}/cancel")
 def api_cancel_job(job_id: str) -> dict[str, Any]:
-    cancel_job(job_id)
-    return {"cancelled": True, "job_id": job_id}
+    return {"cancelled": cancel_job(job_id), "job_id": job_id}
 
 
 @app.get("/api/renders/file/{filename}")
 def api_serve_render(filename: str) -> FileResponse:
-    target = (RENDERS_DIR / Path(filename).name).resolve()
-    if not str(target).startswith(str(RENDERS_DIR.resolve())) or not target.is_file():
+    target = find_output_file(filename)
+    if not target:
         raise HTTPException(status_code=404, detail="Dosya bulunamadı.")
     media = "video/mp4" if target.suffix.lower() == ".mp4" else "application/zip"
     return FileResponse(target, media_type=media)
@@ -421,8 +425,8 @@ def api_serve_render(filename: str) -> FileResponse:
 
 @app.get("/api/renders/download/{filename}")
 def api_download_render(filename: str) -> FileResponse:
-    target = (RENDERS_DIR / Path(filename).name).resolve()
-    if not str(target).startswith(str(RENDERS_DIR.resolve())) or not target.is_file():
+    target = find_output_file(filename)
+    if not target:
         raise HTTPException(status_code=404, detail="Dosya bulunamadı.")
     return FileResponse(target, filename=target.name, media_type="application/octet-stream")
 
@@ -430,8 +434,8 @@ def api_download_render(filename: str) -> FileResponse:
 @app.post("/api/renders/save-to-downloads/{filename}")
 def api_save_to_downloads(filename: str) -> dict[str, Any]:
     """Copy render straight into the user's Windows Downloads folder and highlight it in Explorer."""
-    target = (RENDERS_DIR / Path(filename).name).resolve()
-    if not str(target).startswith(str(RENDERS_DIR.resolve())) or not target.is_file():
+    target = find_output_file(filename)
+    if not target:
         raise HTTPException(status_code=404, detail="Dosya bulunamadı.")
     downloads_dir = Path.home() / "Downloads"
     downloads_dir.mkdir(parents=True, exist_ok=True)
@@ -447,8 +451,8 @@ def api_save_to_downloads(filename: str) -> dict[str, Any]:
 
 @app.delete("/api/renders/{filename}")
 def api_delete_render(filename: str) -> dict[str, Any]:
-    target = (RENDERS_DIR / Path(filename).name).resolve()
-    if not str(target).startswith(str(RENDERS_DIR.resolve())) or not target.is_file():
+    target = find_output_file(filename)
+    if not target:
         raise HTTPException(status_code=404, detail="Dosya bulunamadı.")
     target.unlink()
     return {"deleted": target.name}
