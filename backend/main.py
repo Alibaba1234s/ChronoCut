@@ -61,7 +61,7 @@ from .s2fm_helper import (
     launch_s2fm,
 )
 
-app = FastAPI(title="ChronoCut API", version="1.0.0")
+app = FastAPI(title="ChronoCut API", version="1.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],

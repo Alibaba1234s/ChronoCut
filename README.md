@@ -26,7 +26,7 @@ ChronoCut is a Windows desktop app that reads your CS2 `.dem` files, finds the k
 - **Demo reader:** finds your Steam CS2 replay folder. You can also add FACEIT, Premier or downloaded demos by drag and drop.
 - **Highlight finder:** pick a player and filter by multi-kill, ACE, headshot, AWP, pistol, wallbang, noscope or through smoke. One button selects the best 5 moments.
 - **Automatic recording:** opens CS2 through HLAE, captures the selected kills with game sound, then closes the game. Each finished take is encoded and its raw frames are deleted right away to save disk space.
-- **Works on normal videos too:** adds the same motion blur to an existing OBS or ShadowPlay recording without opening CS2.
+- **Works on normal videos too:** adds motion blur to an existing OBS or ShadowPlay recording without opening CS2. The in-between frames are calculated, not recorded, so fast motion can leave ghost trails. Recording from a demo looks cleaner.
 - **Motion blur control:** 300–900 virtual FPS, shutter angle from 90° to 720° and a choice of blur curve. The app shows the blur length in milliseconds. Optional optical flow for normal videos: motion is calculated at 240 FPS, then blended up to the chosen FPS. It is very slow, about 1.5 minutes per second of 1080p video on a 16-thread CPU.
 - **Music sync:** import your own MP3 or WAV. BPM and the drop are detected, and the drop can be lined up with the first kill of the best clip.
 - **Looks and effects:** color presets, transitions, punch-zoom, camera shake, bloom, RGB split, vignette and a clean killfeed-only HUD.
@@ -78,7 +78,7 @@ ChronoCut, CS2 `.dem` dosyalarını okuyan bir Windows uygulamasıdır. Klip olm
 - **Demo okuyucu:** Steam'deki CS2 tekrar klasörünü kendisi bulur. FACEIT, Premier ya da indirdiğin demoları sürükleyip bırakabilirsin.
 - **An bulucu:** oyuncuyu seç; multi-kill, ACE, headshot, AWP, pistol, wallbang, noscope ya da smoke arkası killere göre süz. Tek düğmeyle en iyi 5 anı seçer.
 - **Otomatik kayıt:** CS2'yi HLAE ile açar, seçtiğin killeri oyun sesiyle kaydeder, bitince oyunu kapatır. Biten her kayıt hemen videoya çevrilir ve ham kareleri silinir, diskte daha az yer tutar.
-- **Normal videolarla da çalışır:** elindeki OBS ya da ShadowPlay kaydına CS2'yi hiç açmadan aynı motion blur'u ekler.
+- **Normal videolarla da çalışır:** elindeki OBS ya da ShadowPlay kaydına CS2'yi hiç açmadan motion blur ekler. Ara kareler kaydedilmez, hesaplanır; hızlı harekette hayalet iz kalabilir. Demodan kayıt daha temiz görünür.
 - **Motion blur ayarı:** 300–900 sanal FPS, 90°–720° shutter açısı ve blur eğrisi. Program blur süresini milisaniye olarak gösterir. Normal videolar için isteğe bağlı optical flow: hareket 240 FPS'te hesaplanır, sonra seçilen FPS'e karıştırılır. Çok yavaştır, 16 iş parçacıklı işlemcide 1080p videonun 1 saniyesi yaklaşık 1,5 dakika sürer.
 - **Müzik uyumu:** kendi MP3 ya da WAV dosyanı ekle. BPM ve drop noktası bulunur, istersen drop en iyi klibin ilk kill anına hizalanır.
 - **Görünüm ve efektler:** renk stilleri, geçişler, punch-zoom, kamera sarsıntısı, bloom, RGB split, vignette ve yalnız killfeed gösteren temiz HUD.
@@ -121,6 +121,8 @@ ChronoCut, CS2 `.dem` dosyalarını okuyan bir Windows uygulamasıdır. Klip olm
 ---
 
 ## Credits / Teşekkürler
+
+**Contributors / Katkıda bulunanlar:** [cmthermis](https://github.com/cmthermis) · [ugurhn](https://github.com/ugurhn)
 
 [HLAE (advancedfx)](https://github.com/advancedfx/advancedfx) · [demoparser2](https://github.com/LaihoE/demoparser) · [FFmpeg](https://ffmpeg.org) · [Blender](https://www.blender.org) · [Source 2 Viewer](https://github.com/ValveResourceFormat/ValveResourceFormat) · [SourceIO](https://github.com/REDxEYE/SourceIO)
 

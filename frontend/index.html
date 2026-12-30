@@ -285,7 +285,7 @@
                 <button type="button" class="mode-card" data-mode="video_blur">
                   <span class="mode-tag cyan">DOĞRUDAN VİDEO İŞLE</span>
                   <strong>Video → 600–900 FPS Blur</strong>
-                  <p>CS2'yi hiç açmadan elindeki gerçek 60/120/240 FPS ekran kaydını (OBS/ShadowPlay) shutter-angle motion blur ile tereyağı gibi MP4'e çevirir.</p>
+                  <p>CS2'yi hiç açmadan elindeki gerçek 60/120/240 FPS ekran kaydını (OBS/ShadowPlay) motion blur'lu MP4'e çevirir. Ara kareler hesaplanır, demodan kayıt kadar temiz olmaz.</p>
                 </button>
               </div>
 
@@ -352,7 +352,7 @@
                 <label class="field">
                   <span>İnterpolasyon Kalitesi</span>
                   <select id="qualityModeSelect">
-                    <option value="fast_blend" selected>Hızlı Frame Blend (Gerçek 600–900 FPS · Çok Hızlı)</option>
+                    <option value="fast_blend" selected>Hızlı Frame Blend (kareleri karıştırır, hızlı harekette iz bırakabilir)</option>
                     <option value="optical_flow">Hibrit Optical Flow (240 FPS Akış → Seçili FPS Blur · Paralel)</option>
                   </select>
                   <small class="muted">Yalnız "Video → Blur" modunda geçerli. Çok yavaştır: 16 iş parçacıklı işlemcide 1080p videonun 1 saniyesi yaklaşık 1,5 dakika sürer.</small>
