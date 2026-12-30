@@ -1,0 +1,2 @@
+# Batch files break with Unix line endings, also inside the ZIP that GitHub makes
+*.bat text eol=crlf

@@ -9,7 +9,7 @@
 Turn CS2 match demos into smooth, motion-blurred highlight clips.<br>
 CS2 maç demolarını akıcı, motion blur'lu kliplere dönüştürür.
 
-[**Download / İndir (ZIP)**](https://github.com/cmthermis/ChronoCut/archive/refs/heads/main.zip)
+[**Download / İndir (ZIP)**](https://github.com/cmthermis/ChronoCut/releases/latest/download/ChronoCut.zip)
 
 [English](#english) · [Türkçe](#türkçe)
 
@@ -37,7 +37,7 @@ ChronoCut is a Windows desktop app that reads your CS2 `.dem` files, finds the k
 
 ### Install
 
-1. [Download the ZIP](https://github.com/cmthermis/ChronoCut/archive/refs/heads/main.zip) and **extract it** to a folder, for example `C:\ChronoCut`.
+1. [Download the ZIP](https://github.com/cmthermis/ChronoCut/releases/latest/download/ChronoCut.zip) and **extract it** to a folder, for example `C:\ChronoCut`.
 2. Double-click `KURULUM.bat` (setup). It installs Python and FFmpeg if they are missing, downloads the libraries and adds a desktop shortcut.
    If Python was just installed, close the window and run `KURULUM.bat` once more.
 3. In the app, open tab **6. Araçlar & Kurulum** (Tools & Setup) and click **Eksik Tüm Araçları Otomatik Kur** (install all missing tools).
@@ -89,7 +89,7 @@ ChronoCut, CS2 `.dem` dosyalarını okuyan bir Windows uygulamasıdır. Klip olm
 
 ### Kurulum
 
-1. [ZIP'i indir](https://github.com/cmthermis/ChronoCut/archive/refs/heads/main.zip) ve bir klasöre **çıkart**, örneğin `C:\ChronoCut`.
+1. [ZIP'i indir](https://github.com/cmthermis/ChronoCut/releases/latest/download/ChronoCut.zip) ve bir klasöre **çıkart**, örneğin `C:\ChronoCut`.
 2. `KURULUM.bat` dosyasına çift tıkla. Eksikse Python ve FFmpeg'i kurar, kütüphaneleri indirir, masaüstüne kısayol ekler.
    Python yeni kurulduysa pencereyi kapatıp `KURULUM.bat` dosyasını bir kez daha çalıştır.
 3. Programda **6. Araçlar & Kurulum** sekmesini aç ve **Eksik Tüm Araçları Otomatik Kur** düğmesine bas.
