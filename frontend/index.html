@@ -1,0 +1,659 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>ChronoCut — CS2 600–900 FPS Clip Studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+            <path d="M12 2L20 7v10l-8 5-8-5V7l8-5z"/>
+            <path d="M9.5 8.5l6.5 3.5-6.5 3.5v-7z" fill="currentColor" stroke="none"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-title">CHRONO<span>CUT</span></span>
+          <span class="brand-sub">CS2 · 600–900 FPS Clip Studio</span>
+        </div>
+      </div>
+
+      <div class="active-match-pill" id="activeMatchPill" hidden>
+        <span class="pill-dot"></span>
+        <span class="pill-map" id="pillMapName">—</span>
+        <span class="pill-score" id="pillScore">—</span>
+        <span class="pill-meta" id="pillMeta">—</span>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-sm btn-primary" id="btnTopAddDemo">+ Demo Ekle</button>
+        <div class="status-chips" id="statusChips">
+          <span class="chip" id="chipCs2" title="Counter-Strike 2">CS2</span>
+          <span class="chip" id="chipFfmpeg" title="FFmpeg Motion Blur Engine">FFmpeg</span>
+          <span class="chip" id="chipHlae" title="HLAE 600-900 FPS Kayıt">HLAE</span>
+        </div>
+        <button type="button" class="btn-icon" id="btnOpenSettings" aria-label="Ayarlar" title="Ayarlar">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Primary Tab Navigation -->
+    <nav class="tabbar" role="tablist" aria-label="Stüdyo bölümleri">
+      <button type="button" role="tab" id="tab-demos" aria-selected="true" aria-controls="panel-demos">
+        <span class="tab-step">1</span>
+        <span>Demolar</span>
+        <span class="tab-badge" id="badgeDemos">0</span>
+      </button>
+      <button type="button" role="tab" id="tab-players" aria-selected="false" aria-controls="panel-players">
+        <span class="tab-step">2</span>
+        <span>Oyuncular &amp; Anlar</span>
+        <span class="tab-badge" id="badgeSelectedClips">0</span>
+      </button>
+      <button type="button" role="tab" id="tab-music" aria-selected="false" aria-controls="panel-music">
+        <span class="tab-step">3</span>
+        <span>Müzik Stüdyosu</span>
+        <span class="tab-badge tab-badge-cyan" id="badgeMusic">Hazır</span>
+      </button>
+      <button type="button" role="tab" id="tab-studio" aria-selected="false" aria-controls="panel-studio">
+        <span class="tab-step">4</span>
+        <span>FX &amp; 600–900 FPS</span>
+      </button>
+      <button type="button" role="tab" id="tab-renders" aria-selected="false" aria-controls="panel-renders">
+        <span class="tab-step">5</span>
+        <span>Kuyruk &amp; Çıktı</span>
+        <span class="tab-badge tab-badge-amber" id="badgeJobs" hidden>0</span>
+      </button>
+      <button type="button" role="tab" id="tab-tools" aria-selected="false" aria-controls="panel-tools">
+        <span class="tab-step">6</span>
+        <span>Araçlar &amp; Kurulum</span>
+        <span class="tab-badge tab-badge-cyan" id="badgeTools">—</span>
+      </button>
+    </nav>
+
+    <!-- Workspace Panels -->
+    <main class="workspace">
+      <!-- PANEL 1: DEMOS -->
+      <section role="tabpanel" id="panel-demos" aria-labelledby="tab-demos" class="panel-wrap">
+        <div class="panel-inner demos-layout">
+          <div class="hero-banner">
+            <div class="hero-copy">
+              <div class="eyebrow">OTOMATİK CS2 DEMO OKUYUCU</div>
+              <h1>Maç demolarını tara, oyuncuyu seç, <span>600–900 FPS</span> klip çıkar.</h1>
+              <p>Bilgisayarındaki Steam CS2 tekrar klasörü otomatik algılandı. Herhangi bir <code>.dem</code> dosyasına tıkla; oyuncular, killer, headshot, multi-kill, wallbang ve noscope anları saniyeler içinde çıkarılsın.</p>
+              <div class="hero-actions">
+                <button type="button" class="btn btn-primary" id="btnHeroAddDemo">
+                  + Yeni Demo Ekle (.dem)
+                </button>
+                <button type="button" class="btn btn-ghost" id="btnRefreshDemos">
+                  Klasörü Yenile
+                </button>
+              </div>
+            </div>
+            <label class="dropzone" id="demoDropzone" for="demoFileInput">
+              <input type="file" id="demoFileInput" accept=".dem" hidden>
+              <div class="dropzone-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                  <polyline points="17 8 12 3 7 8"/>
+                  <line x1="12" y1="3" x2="12" y2="15"/>
+                </svg>
+              </div>
+              <strong>.DEM Dosyası Sürükle veya Seç</strong>
+              <span>CS2 maç demosu (.dem) otomatik analiz edilir</span>
+            </label>
+          </div>
+
+          <div class="section-header">
+            <div>
+              <h2>Algılanan CS2 Demoları</h2>
+              <span class="muted mono" id="replaysPathLabel">Taranıyor...</span>
+            </div>
+            <div class="search-box" style="display:flex;gap:8px;align-items:center">
+              <button type="button" class="btn btn-sm btn-primary" id="btnHeaderAddDemo">+ Yeni Demo Ekle</button>
+              <input type="search" id="demoSearch" placeholder="Demo veya harita ara...">
+            </div>
+          </div>
+
+          <div class="parse-status" id="parseStatus" hidden>
+            <div class="spinner" aria-hidden="true"></div>
+            <div>
+              <strong id="parseStatusTitle">Demo analiz ediliyor...</strong>
+              <div class="muted">demoparser2 ile oyuncular, killer, roundlar ve highlight anları çıkarılıyor.</div>
+            </div>
+          </div>
+
+          <div class="demo-grid" id="demoGrid"></div>
+        </div>
+      </section>
+
+      <!-- PANEL 2: PLAYERS & MOMENTS -->
+      <section role="tabpanel" id="panel-players" aria-labelledby="tab-players" class="panel-wrap" hidden>
+        <div class="panel-inner">
+          <div class="empty-state" id="playersEmpty">
+            <h3>Henüz bir demo açılmadı</h3>
+            <p>Önce <strong>Demolar</strong> sekmesinden bir CS2 <code>.dem</code> dosyası seç ve analiz et.</p>
+            <button type="button" class="btn btn-primary" data-go-tab="demos">Demolara Git</button>
+          </div>
+
+          <div id="playersWorkspace" hidden class="players-layout">
+            <!-- Left: Roster -->
+            <aside class="roster-panel">
+              <div class="roster-head">
+                <div>
+                  <h2>Oyuncu Listesi</h2>
+                  <span class="muted" id="rosterMatchInfo">—</span>
+                </div>
+                <div class="segmented" id="teamFilter">
+                  <button type="button" class="seg-btn active" data-team="ALL">Tümü</button>
+                  <button type="button" class="seg-btn" data-team="CT">CT</button>
+                  <button type="button" class="seg-btn" data-team="T">T</button>
+                </div>
+              </div>
+              <div class="roster-list" id="rosterList"></div>
+            </aside>
+
+            <!-- Right: Selected Player Moments -->
+            <section class="moments-panel">
+              <div class="player-hero" id="playerHero"></div>
+
+              <div class="moments-toolbar">
+                <div class="filter-chips" id="momentFilters">
+                  <button type="button" class="fchip active" data-filter="ALL">Tümü</button>
+                  <button type="button" class="fchip" data-filter="MULTI">Multi-Kill (2K+)</button>
+                  <button type="button" class="fchip" data-filter="BIG">3K / 4K / ACE</button>
+                  <button type="button" class="fchip" data-filter="HS">Headshot</button>
+                  <button type="button" class="fchip" data-filter="AWP">AWP</button>
+                  <button type="button" class="fchip" data-filter="SPECIAL">Wallbang / NoScope / Smoke</button>
+                  <button type="button" class="fchip" data-filter="PISTOL">Pistol</button>
+                </div>
+                <div class="moments-actions">
+                  <button type="button" class="btn btn-sm btn-ghost" id="btnSelectTop">En İyi 5 Anı Seç</button>
+                  <button type="button" class="btn btn-sm btn-ghost" id="btnClearClips">Temizle</button>
+                </div>
+              </div>
+
+              <div class="kill-timeline-bar" id="killTimelineBar" title="Maç içi kill dağılımı"></div>
+
+              <div class="clips-grid" id="clipsGrid"></div>
+
+              <div class="sticky-selection-bar" id="selectionBar">
+                <div class="sel-info">
+                  <strong id="selCountText">0 klip seçili</strong>
+                  <span class="muted" id="selDurText">Toplam süre: 0s</span>
+                </div>
+                <div class="sel-btns">
+                  <button type="button" class="btn btn-ghost" id="btnCopyAllCommands">CS2 Komutlarını Kopyala</button>
+                  <button type="button" class="btn btn-primary" data-go-tab="studio">FX &amp; Render'a Geç →</button>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <!-- PANEL 3: MUSIC STUDIO -->
+      <section role="tabpanel" id="panel-music" aria-labelledby="tab-music" class="panel-wrap" hidden>
+        <div class="panel-inner music-layout">
+          <div class="music-main">
+            <div class="section-header">
+              <div>
+                <h2>Müzik Kütüphanesi (Gerçek MP3 / WAV)</h2>
+                <p class="muted">Sahte/yapay müzikler kaldırıldı. Kendi istediğin NCS, Phonk veya telifli MP3/WAV dosyanı sürükleyip bırak — BPM ve drop noktası otomatik bulunur. Müzik seçmezsen klipler orijinal CS2 oyun sesiyle çıkar.</p>
+              </div>
+              <div class="header-btns">
+                <button type="button" class="btn btn-ghost" id="btnOpenMusicFolder">Müzik Klasörü</button>
+                <label class="btn btn-primary" for="musicFileInput">
+                  + Kendi Müziğini Ekle (MP3/WAV)
+                  <input type="file" id="musicFileInput" accept=".mp3,.wav,.flac,.ogg,.m4a,.aac" hidden>
+                </label>
+              </div>
+            </div>
+
+            <!-- Interactive Waveform Player -->
+            <div class="waveform-card" id="waveformCard">
+              <div class="wf-top">
+                <div class="wf-now">
+                  <button type="button" class="play-circle" id="btnPlayPause" aria-label="Oynat / Duraklat">
+                    <svg id="iconPlay" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                    <svg id="iconPause" viewBox="0 0 24 24" fill="currentColor" hidden><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+                  </button>
+                  <div>
+                    <div class="wf-title" id="wfTitle">Müzik seçilmedi</div>
+                    <div class="wf-meta" id="wfMeta">—</div>
+                  </div>
+                </div>
+                <div class="wf-badges">
+                  <span class="mono-pill" id="wfBpm">— BPM</span>
+                  <span class="mono-pill cyan" id="wfDrop">DROP: —</span>
+                  <span class="mono-pill" id="wfTime">00:00 / 00:00</span>
+                </div>
+              </div>
+              <canvas id="waveformCanvas" width="1100" height="120" aria-label="Ses dalga formu ve beat işaretleri"></canvas>
+              <div class="wf-controls">
+                <label class="toggle-line">
+                  <input type="checkbox" id="chkAlignDrop" checked>
+                  <span>Drop anını klibin patlama noktasına otomatik hizala</span>
+                </label>
+                <div class="vol-group">
+                  <label for="musicVolumeSlider">Müzik Ses</label>
+                  <input type="range" id="musicVolumeSlider" min="0" max="1" step="0.05" value="0.85">
+                  <span class="mono" id="musicVolVal">85%</span>
+                </div>
+              </div>
+              <audio id="audioPlayer" preload="metadata"></audio>
+            </div>
+
+            <div class="track-grid" id="trackGrid"></div>
+          </div>
+
+          <aside class="catalog-panel">
+            <h3>Popüler NCS &amp; Phonk Edit Önerileri</h3>
+            <p class="muted small">Telif hakları nedeniyle ticari şarkılar program içine gömülmez. Resmi sayfalardan veya kendi arşivinden indirip üstteki butonla sürüklemen yeterli; BPM &amp; Beat-Sync anında çalışır.</p>
+            <div class="catalog-list" id="catalogList"></div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- PANEL 4: FX & 600–900 FPS RENDER -->
+      <section role="tabpanel" id="panel-studio" aria-labelledby="tab-studio" class="panel-wrap" hidden>
+        <div class="panel-inner studio-layout">
+          <div class="studio-controls">
+            <!-- Engine Mode Selector -->
+            <div class="studio-card">
+              <h3>1. Render Motoru</h3>
+              <div class="mode-cards" id="renderModeCards" style="grid-template-columns: 1fr 1fr">
+                <button type="button" class="mode-card active" data-mode="hlae_auto">
+                  <span class="mode-tag amber">GERÇEK CS2 DEMO KAYDI</span>
+                  <strong>Otomatik HLAE (600–900 FPS)</strong>
+                  <p>Seçili oyuncunun killerini <code>cs2.exe + AfxHookSource2</code> ile otomatik yakalar, gerçek CS2 oyun sesini alır ve FFmpeg ile motion-blur MP4 çıkarır. (Önemli: .dem dosyasında piksel olmadığı için CS2 penceresi arka planda açılıp iş bitince otomatik kapanır.)</p>
+                </button>
+                <button type="button" class="mode-card" data-mode="video_blur">
+                  <span class="mode-tag cyan">DOĞRUDAN VİDEO İŞLE</span>
+                  <strong>Video → 600–900 FPS Blur</strong>
+                  <p>CS2'yi hiç açmadan elindeki gerçek 60/120/240 FPS ekran kaydını (OBS/ShadowPlay) shutter-angle motion blur ile tereyağı gibi MP4'e çevirir.</p>
+                </button>
+              </div>
+
+              <div class="hlae-banner" id="hlaeInstallBanner" hidden>
+                <div>
+                  <strong>HLAE henüz kurulu değil</strong>
+                  <div class="muted small">Tam otomatik arka plan 600–900 FPS kaydı için resmi HLAE sürümünü (advancedfx GitHub) tek tıkla indirebilirsin.</div>
+                </div>
+                <button type="button" class="btn btn-sm btn-primary" id="btnInstallHlaeStudio">HLAE Otomatik Kur</button>
+              </div>
+
+              <div class="upload-video-box" id="uploadVideoBox" hidden>
+                <label class="dropzone compact" for="videoFileInput">
+                  <input type="file" id="videoFileInput" accept=".mp4,.mkv,.mov,.avi,.webm" hidden>
+                  <strong id="videoUploadLabel">İşlenecek Video Klibini Seç (MP4 / MKV / MOV)</strong>
+                  <span>60, 120 veya 240 FPS ham CS2 kaydını sürükle</span>
+                </label>
+                <div class="trim-row">
+                  <label>Başlangıç (sn)<input type="number" id="trimStart" value="0" min="0" step="0.5"></label>
+                  <label>Süre (sn, 0=tümü)<input type="number" id="trimDuration" value="0" min="0" step="0.5"></label>
+                  <label>Oyun Sesi<input type="range" id="gameVolumeSlider" min="0" max="1" step="0.05" value="0.55"></label>
+                </div>
+              </div>
+            </div>
+
+            <!-- Motion Blur & FPS Engine -->
+            <div class="studio-card">
+              <div class="card-head-row">
+                <h3>2. 600–900 FPS Motion Blur Ayarları</h3>
+                <div style="display:flex;gap:8px;align-items:center">
+                  <button type="button" class="btn btn-sm btn-primary" id="btnPresetPgl">PGL Major 2026 Ayarı</button>
+                  <span class="mono-pill cyan" id="blendReadout">10 alt-kare blend</span>
+                </div>
+              </div>
+
+              <div class="fps-selector" id="fpsSelector">
+                <button type="button" class="fps-btn" data-fps="300"><strong>300 FPS</strong><span>Hafif Blur</span></button>
+                <button type="button" class="fps-btn active" data-fps="600"><strong>600 FPS</strong><span>CSChrono Tatlı</span></button>
+                <button type="button" class="fps-btn" data-fps="750"><strong>750 FPS</strong><span>Sinematik</span></button>
+                <button type="button" class="fps-btn" data-fps="900"><strong>900 FPS</strong><span>Ultra Smooth</span></button>
+              </div>
+
+              <div class="form-grid-2">
+                <label class="field">
+                  <span>Shutter Angle <strong class="mono" id="shutterVal">360°</strong></span>
+                  <input type="range" id="shutterSlider" min="90" max="360" step="15" value="360">
+                </label>
+                <label class="field">
+                  <span>Çıkış FPS</span>
+                  <select id="outputFpsSelect">
+                    <option value="60" selected>60 FPS (Ağır Motion Blur · CSChrono Önerilen)</option>
+                    <option value="120">120 FPS (Daha Hafif Blur / Çok Akıcı)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Blur Eğrisi</span>
+                  <select id="blurCurveSelect">
+                    <option value="gaussian" selected>Gaussian (Sinematik Film · Önerilen)</option>
+                    <option value="trail">Trail (Hızlı Flick İzi)</option>
+                    <option value="linear">Linear (Eşit Dağılım)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>İnterpolasyon Kalitesi</span>
+                  <select id="qualityModeSelect">
+                    <option value="fast_blend" selected>Hızlı Frame Blend (Çok Hızlı · Akıcı)</option>
+                    <option value="optical_flow">Optical Flow MCI (En Yüksek Kalite · Yavaş)</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="shutter-viz">
+                <div class="shutter-viz-head">
+                  <span>Canlı Motion Blur Simülasyonu</span>
+                  <span class="muted mono" id="shutterVizLabel">600 FPS · 180° · Gaussian</span>
+                </div>
+                <canvas id="shutterCanvas" width="760" height="88"></canvas>
+              </div>
+            </div>
+
+            <!-- Look & Format -->
+            <div class="studio-card">
+              <h3>3. Görsel Stil, Format &amp; Efektler</h3>
+              <div class="grade-grid" id="gradeGrid">
+                <button type="button" class="grade-card" data-grade="pgl_major">
+                  <span class="grade-swatch swatch-pgl"></span>
+                  <strong>PGL Major</strong>
+                </button>
+                <button type="button" class="grade-card active" data-grade="cschrono">
+                  <span class="grade-swatch swatch-cschrono"></span>
+                  <strong>CSChrono</strong>
+                </button>
+                <button type="button" class="grade-card" data-grade="clean">
+                  <span class="grade-swatch swatch-clean"></span>
+                  <strong>Clean Pro</strong>
+                </button>
+                <button type="button" class="grade-card" data-grade="cyber">
+                  <span class="grade-swatch swatch-cyber"></span>
+                  <strong>Cyber Neon</strong>
+                </button>
+                <button type="button" class="grade-card" data-grade="phonk">
+                  <span class="grade-swatch swatch-phonk"></span>
+                  <strong>Dark Phonk</strong>
+                </button>
+                <button type="button" class="grade-card" data-grade="warm">
+                  <span class="grade-swatch swatch-warm"></span>
+                  <strong>Warm Film</strong>
+                </button>
+                <button type="button" class="grade-card" data-grade="none">
+                  <span class="grade-swatch swatch-none"></span>
+                  <strong>Orijinal</strong>
+                </button>
+              </div>
+
+              <div class="form-grid-2" style="margin-top: 14px;">
+                <label class="field">
+                  <span>En-Boy Oranı</span>
+                  <select id="aspectSelect">
+                    <option value="16:9" selected>16:9 (1920×1080 · YouTube / Yatay)</option>
+                    <option value="4:3">4:3 (1440×1080 · CS2 Klasik)</option>
+                    <option value="9:16">9:16 (1080×1920 · TikTok / Reels / Shorts)</option>
+                    <option value="21:9">21:9 (1920×822 · Sinematik Ultra-Wide)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Donanım Encoder</span>
+                  <select id="encoderSelect">
+                    <option value="auto" selected>Otomatik (GPU Öncelikli)</option>
+                    <option value="h264_nvenc">NVIDIA NVENC (Çok Hızlı)</option>
+                    <option value="h264_amf">AMD AMF</option>
+                    <option value="h264_qsv">Intel QuickSync</option>
+                    <option value="libx264">CPU x264 (En Yüksek Kalite)</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="toggle-grid">
+                <label class="toggle-line"><input type="checkbox" id="chkVignette" checked><span>Sinematik Vignette</span></label>
+                <label class="toggle-line"><input type="checkbox" id="chkKillFlash" checked><span>Kill Impact Flash</span></label>
+                <label class="toggle-line"><input type="checkbox" id="chkShowHud" checked><span>Oyuncu / ACE HUD Rozeti</span></label>
+                <label class="toggle-line"><input type="checkbox" id="chkCleanHud" checked><span>Sadece Killfeed (Temiz CS2 HUD)</span></label>
+              </div>
+              <div class="blender-divider">MONTAJ GEÇİŞLERİ &amp; KAMERA EFEKTLERİ (OTOMATİK)</div>
+              <div class="form-grid-2" style="margin-bottom:10px">
+                <label class="field">
+                  <span>Klipler Arası Geçiş (xfade)</span>
+                  <select id="transitionStyleSelect">
+                    <option value="auto" selected>Otomatik Karışık (Whip / Flash / Zoom / Radial)</option>
+                    <option value="smoothleft">Whip Pan Sol</option>
+                    <option value="smoothright">Whip Pan Sağ</option>
+                    <option value="fadewhite">Flash Beyaz Geçiş</option>
+                    <option value="circleopen">Zoom Circle Open</option>
+                    <option value="radial">Radial Wipe</option>
+                    <option value="dissolve">Sinematik Dissolve</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Geçiş Süresi (sn)</span>
+                  <input type="number" id="transitionDurInput" value="0.36" min="0.15" max="0.80" step="0.05">
+                </label>
+              </div>
+              <div class="toggle-grid">
+                <label class="toggle-line"><input type="checkbox" id="chkPunchZoom" checked><span>Kill Punch-Zoom (1.00→1.095)</span></label>
+                <label class="toggle-line"><input type="checkbox" id="chkCameraShake" checked><span>Kill Kamera Sarsıntısı (Shake)</span></label>
+                <label class="toggle-line"><input type="checkbox" id="chkBloom" checked><span>Filmic Fog Glow Bloom</span></label>
+                <label class="toggle-line"><input type="checkbox" id="chkRgbPulse" checked><span>RGB Split / Chromatic Aberration</span></label>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right Summary / Launch -->
+          <aside class="render-summary">
+            <div class="summary-card">
+              <h3>Çıktı Özeti</h3>
+              <dl class="summary-dl">
+                <div><dt>Demo</dt><dd id="sumDemo">Seçilmedi</dd></div>
+                <div><dt>Oyuncu</dt><dd id="sumPlayer">—</dd></div>
+                <div><dt>Seçili Klip</dt><dd id="sumClips">0 an</dd></div>
+                <div><dt>Müzik</dt><dd id="sumMusic">Seçilmedi</dd></div>
+                <div><dt>Sanal FPS</dt><dd class="mono amber" id="sumFps">600 FPS → 60 FPS</dd></div>
+                <div><dt>Shutter</dt><dd class="mono" id="sumShutter">180° · Gaussian</dd></div>
+                <div><dt>Görsel</dt><dd id="sumGrade">CSChrono · 16:9</dd></div>
+              </dl>
+
+              <div class="summary-actions">
+                <button type="button" class="btn btn-primary btn-lg btn-block" id="btnStartRender">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+                  <span id="btnStartRenderLabel">Otomatik HLAE 600 FPS Başlat</span>
+                </button>
+                <button type="button" class="btn btn-ghost btn-block" id="btnGenerateBundleOnly">
+                  Sadece HLAE CFG Paketi (.ZIP) Üret
+                </button>
+              </div>
+              <div class="blender-divider">BLENDER 5.3 &amp; S2FM</div>
+              <div class="summary-actions">
+                <button type="button" class="btn btn-ghost btn-block" id="btnBlender3D">
+                  3D Flick Sahnesi → Blender (.blend + MP4)
+                </button>
+                <button type="button" class="btn btn-ghost btn-block" id="btnBlenderFinalize">
+                  Son Klibi AgX + Bloom + Killfeed İşle
+                </button>
+                <button type="button" class="btn btn-ghost btn-block" id="btnApplyMontageFx">
+                  Son Klibe Montaj FX (Zoom/Shake/Bloom) Uygula
+                </button>
+                <button type="button" class="btn btn-ghost btn-block" id="btnS2fmShotSheet">
+                  S2FM Sahne Rehberi Üret &amp; Aç
+                </button>
+              </div>
+            </div>
+
+            <div class="summary-card" id="bundlePreviewCard" hidden>
+              <div class="card-head-row">
+                <h4>Üretilen HLAE Paketi</h4>
+                <a class="btn btn-sm btn-primary" id="bundleZipLink" download>ZIP İndir</a>
+              </div>
+              <pre class="cfg-preview" id="bundleCfgPreview"></pre>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- PANEL 5: RENDERS / QUEUE -->
+      <section role="tabpanel" id="panel-renders" aria-labelledby="tab-renders" class="panel-wrap" hidden>
+        <div class="panel-inner">
+          <div class="section-header">
+            <div>
+              <h2>Render Kuyruğu &amp; Çıktılar</h2>
+              <p class="muted">Tüm 600–900 FPS videoların ve HLAE kayıt paketlerin burada listelenir.</p>
+            </div>
+            <div class="header-btns">
+              <button type="button" class="btn btn-ghost" id="btnOpenRendersFolder">Çıktı Klasörünü Aç</button>
+              <button type="button" class="btn btn-ghost" id="btnRefreshJobs">Yenile</button>
+            </div>
+          </div>
+
+          <div class="jobs-list" id="jobsList"></div>
+
+          <div class="section-header" style="margin-top: 28px;">
+            <h3>Kayıtlı Video &amp; Paketler</h3>
+          </div>
+          <div class="renders-grid" id="rendersGrid"></div>
+        </div>
+      </section>
+
+      <!-- PANEL 6: ALL-IN-ONE TOOLCHAIN INSTALLER -->
+      <section role="tabpanel" id="panel-tools" aria-labelledby="tab-tools" class="panel-wrap" hidden>
+        <div class="panel-inner">
+          <div class="section-header">
+            <div>
+              <h2>Hepsi Bir Arada Kurulum Yöneticisi</h2>
+              <p class="muted">CS2 sinematik ve 600–900 FPS fragmovie ekosistemi (HLAE, FFmpeg, Blender, Source2Viewer, SourceIO ve S2FM) tek ekrandan yönetilir.</p>
+            </div>
+            <div class="header-btns">
+              <button type="button" class="btn btn-ghost" id="btnRefreshTools">Durumu Yenile</button>
+              <button type="button" class="btn btn-primary" id="btnInstallAllTools">Eksik Tüm Araçları Otomatik Kur</button>
+            </div>
+          </div>
+          <div class="tools-grid" id="toolsGrid"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Settings Modal Dialog (native <dialog> per Modern Web Guidance) -->
+  <dialog id="settingsDialog" closedby="any" aria-labelledby="settingsTitle">
+    <div class="dialog-inner">
+      <div class="dialog-head">
+        <h1 id="settingsTitle">Stüdyo Ayarları</h1>
+        <form method="dialog">
+          <button type="submit" class="btn-icon" aria-label="Kapat">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </form>
+      </div>
+      <div class="dialog-body">
+        <label class="field">
+          <span>CS2 Yürütülebilir Dosyası (cs2.exe)</span>
+          <input type="text" id="setCs2Exe" class="mono">
+        </label>
+        <label class="field">
+          <span>CS2 Replays Klasörü (.dem)</span>
+          <input type="text" id="setReplaysDir" class="mono">
+        </label>
+        <label class="field">
+          <span>HLAE.exe Yolu (Tam otomatik 600–900 FPS kayıt için)</span>
+          <div style="display:flex;gap:8px">
+            <input type="text" id="setHlaeExe" class="mono" placeholder="Örn: C:\HLAE\HLAE.exe" style="flex:1">
+            <button type="button" class="btn btn-sm btn-primary" id="btnInstallHlaeModal">Otomatik Kur</button>
+          </div>
+          <small class="muted">Resmi kaynak: <a href="https://github.com/advancedfx/advancedfx/releases" target="_blank" rel="noopener">github.com/advancedfx/advancedfx/releases</a></small>
+        </label>
+        <div class="diag-box" id="diagBox"></div>
+      </div>
+      <div class="dialog-foot">
+        <button type="button" class="btn btn-ghost" id="btnClearCache">Demo Önbelleğini Temizle</button>
+        <div class="dialog-foot-right">
+          <form method="dialog"><button type="submit" class="btn btn-ghost">İptal</button></form>
+          <button type="button" class="btn btn-primary" id="btnSaveSettings" autofocus>Kaydet</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Add Demo Modal Dialog -->
+  <dialog id="addDemoDialog" closedby="any" aria-labelledby="addDemoTitle">
+    <div class="dialog-inner">
+      <div class="dialog-head">
+        <h1 id="addDemoTitle">Yeni CS2 Demo Ekle (.dem)</h1>
+        <form method="dialog">
+          <button type="submit" class="btn-icon" aria-label="Kapat">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </form>
+      </div>
+      <div class="dialog-body">
+        <label class="dropzone" id="modalDemoDropzone" for="modalDemoFileInput">
+          <input type="file" id="modalDemoFileInput" accept=".dem" multiple hidden>
+          <div class="dropzone-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="17 8 12 3 7 8"/>
+              <line x1="12" y1="3" x2="12" y2="15"/>
+            </svg>
+          </div>
+          <strong>Bir veya Birden Fazla .DEM Dosyası Sürükle / Seç</strong>
+          <span>FACEIT, Premier, İndirilenler veya özel maç demoları</span>
+        </label>
+
+        <div class="field">
+          <span>Veya Dosya / Klasör Yolu Yapıştır</span>
+          <div style="display:flex;gap:8px">
+            <input type="text" id="addDemoPathInput" class="mono" placeholder="Örn: C:\Users\...\Downloads\match.dem" style="flex:1">
+            <button type="button" class="btn btn-primary" id="btnAddDemoPath">İçe Aktar</button>
+          </div>
+          <small class="muted">İstersen tüm bir klasör yolunu yapıştırıp içindeki bütün <code>.dem</code> dosyalarını topluca ekleyebilirsin.</small>
+        </div>
+      </div>
+      <div class="dialog-foot">
+        <span class="muted small">Yüklenen demolar yerel olarak analiz edilir.</span>
+        <form method="dialog"><button type="submit" class="btn btn-ghost">Kapat</button></form>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Video Lightbox Modal -->
+  <dialog id="videoDialog" closedby="any" aria-labelledby="videoDialogTitle">
+    <div class="dialog-inner dialog-wide">
+      <div class="dialog-head">
+        <h1 id="videoDialogTitle">Video Önizleme</h1>
+        <form method="dialog">
+          <button type="submit" class="btn-icon" aria-label="Kapat">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </form>
+      </div>
+      <div class="video-modal-body">
+        <video id="modalVideoPlayer" controls autoplay loop playsinline></video>
+      </div>
+      <div class="dialog-foot">
+        <span class="muted mono" id="videoDialogMeta"></span>
+        <button type="button" class="btn btn-primary" id="videoDialogDownload">İndirilenler'e Kaydet</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Toast Stack -->
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

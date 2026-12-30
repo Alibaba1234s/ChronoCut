@@ -1,0 +1,13 @@
+# Kurulumda yeniden olusur
+.venv/
+__pycache__/
+*.pyc
+tools/
+
+# Kisisel veri ve ciktilar
+cache/
+renders/
+uploads/
+music/
+*.log
+*.dem
